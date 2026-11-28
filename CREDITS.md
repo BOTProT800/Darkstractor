@@ -113,12 +113,19 @@ License conflicts with no external license in the current state of the tree.
 
 - **Author(s):** the PyInstaller Development Team.
 - **Source:** https://github.com/pyinstaller/pyinstaller
-- **License:** **GPL-2.0-or-later WITH a bootloader exception — needs verification** against the
-  `COPYING.txt` of the exact version the workflow installs. The exception is what allows the
-  bootloader to be linked into an application that is not GPL; without it, shipping the
-  executable would drag Darkstractor into the GPL. This has to be confirmed, not assumed.
+- **License:** **GPL-2.0-or-later WITH a bootloader exception**, confirmed on 2026-11-27 for
+  **PyInstaller 6.22.3**: its `COPYING.txt` gives "unlimited permission to link or embed
+  compiled bootloader and related files into combinations with other programs" and to
+  distribute them, and says the bootloader files are also under Apache-2.0. The exception is
+  what allows the bootloader to be linked into an application that is not GPL; without it,
+  shipping the executable would drag Darkstractor into the GPL. The release workflow installs
+  whatever version is current, so the check has to be repeated for the version that builds a
+  published binary.
 - **Verified in:** nothing verifiable in the repo. PyInstaller is not tracked here; it is
-  installed by [.github/workflows/release.yml](.github/workflows/release.yml) at build time.
+  installed by [.github/workflows/release.yml](.github/workflows/release.yml) at build time. The
+  check above read `pyinstaller-6.22.3.dist-info/licenses/COPYING.txt` and the package metadata
+  in a throwaway virtual environment, used on 2026-11-27 to confirm that
+  [darkstractor.spec](darkstractor.spec) still builds an executable that opens the 3D viewer.
 - **Redistribution:** **Not in the repository.** But the `Darkstractor.exe` the recipe produces
   **embeds PyInstaller's bootloader and the CPython runtime**. Publishing that file is
   redistributing third-party binaries, so before any release is cut, the licenses of those
@@ -512,6 +519,7 @@ entry moves here, dated, when the material it describes stops being used.
    ([darkstractor.spec](darkstractor.spec)) but **no binary has been published**. The `.exe`
    bundles PyInstaller's bootloader and the CPython runtime, which is the exact situation point 4
    describes. Before the first release: confirm PyInstaller's bootloader exception in the
-   `COPYING.txt` of the version being used, ship the PSF license for the bundled CPython and
+   `COPYING.txt` of the version being used (done for 6.22.3 on 2026-11-27; the workflow does not
+   pin a version), ship the PSF license for the bundled CPython and
    PyInstaller's own notice alongside the download, and state which release of each was used.
    Adding the recipe imposes nothing; publishing the binary does.
