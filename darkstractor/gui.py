@@ -12,9 +12,11 @@ from tkinter import filedialog, messagebox, ttk
 
 from .errors import CancelledError, DarkstractorError
 from .formats import dds
+from .gl import GLUnavailable
 from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_language, t
 from .models import Archive, Entry
 from .preview import FULL_DETAIL_MAX_SIDE, PREVIEW_MAX_SIDE, ImageWindow
+from .scene import Scene, load_scene
 from .settings import COLLISION_POLICIES, load_settings, resolve_collision, save_settings
 from .service import (
     ensure_free_space,
@@ -28,6 +30,7 @@ from .service import (
     read_member_bytes,
     scan_game,
 )
+from .viewer3d import ModelWindow
 
 DEFAULT_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition")
 
@@ -38,8 +41,10 @@ COLLISION_LABELS = {
     "overwrite": "gui.collision_overwrite",
 }
 
-#: Tipos de recurso que la vista previa sabe dibujar.
-VIEWABLE_KINDS = frozenset({"obp-dds"})
+#: Tipos de recurso que se pueden ver sin extraerlos.
+VIEWABLE_KINDS = frozenset({"obp-dds", "obp-model", "obp-o3d"})
+#: Los que se abren en el visor 3D; el resto, en la vista previa de imágenes.
+MODEL_KINDS = frozenset({"obp-model", "obp-o3d"})
 
 
 class DarkstractorApp(tk.Tk):
@@ -66,6 +71,8 @@ class DarkstractorApp(tk.Tk):
         #: Última textura abierta y sus bytes, para no releerla al pedir detalle.
         self.preview_entry: Entry | None = None
         self.preview_data: bytes | None = None
+        self.model_window: ModelWindow | None = None
+        self.model_thread: threading.Thread | None = None
 
         saved = load_settings()
         # La CLI ya resolvió --lang antes de llegar aquí; sin ella manda lo
@@ -315,7 +322,7 @@ class DarkstractorApp(tk.Tk):
         self.files_label.configure(text=t("gui.files"))
         self.back_button.configure(text=t("gui.back"))
         self.explore_button.configure(text=t("gui.open_package"))
-        self.preview_button.configure(text=t("gui.view_image"))
+        self.preview_button.configure(text=t("gui.view"))
         self.filter_label.configure(text=t("gui.filter"))
         for column, key in (
             ("#0", "gui.col_path"),
@@ -336,6 +343,8 @@ class DarkstractorApp(tk.Tk):
         self._render_summary()
         if self.preview_window is not None and self.preview_window.winfo_exists():
             self.preview_window.apply_language()
+        if self.model_window is not None and self.model_window.winfo_exists():
+            self.model_window.apply_language()
 
     def _on_language_selected(self, _event=None) -> None:
         index = self.language_box.current()
@@ -543,7 +552,7 @@ class DarkstractorApp(tk.Tk):
         return self.visible_entries[int(selected[0])]
 
     def activate_selected(self) -> None:
-        """Doble clic: abre el paquete, o enseña la textura si lo que hay es una."""
+        """Doble clic: abre el paquete, o enseña la textura, el modelo o el objeto."""
         entry = self._single_selection()
         if entry is not None and entry.kind in VIEWABLE_KINDS:
             self.view_selected()
@@ -551,14 +560,58 @@ class DarkstractorApp(tk.Tk):
             self.explore_selected()
 
     def view_selected(self) -> None:
+        """Abre la ventana que toca según el tipo: imagen o modelo."""
         entry = self._single_selection()
         if entry is None:
-            messagebox.showinfo("Darkstractor", t("dialog.select_texture"))
+            messagebox.showinfo("Darkstractor", t("dialog.select_viewable"))
             return
         if entry.kind not in VIEWABLE_KINDS:
-            messagebox.showinfo(t("preview.title"), t("dialog.only_dds"))
+            messagebox.showinfo("Darkstractor", t("dialog.not_viewable"))
             return
-        self._load_preview(entry)
+        if entry.kind in MODEL_KINDS:
+            self._load_model(entry)
+        else:
+            self._load_preview(entry)
+
+    def _load_model(self, entry: Entry) -> None:
+        """Lee y analiza el modelo en un hilo aparte; OpenGL, en el de la interfaz."""
+        if self.model_thread and self.model_thread.is_alive():
+            return
+        self.preview_button.configure(state="disabled")
+        self._set_status("status.reading", name=entry.name)
+
+        def run() -> None:
+            try:
+                scene = load_scene(entry)
+            except Exception as exc:
+                self.messages.put(("model-error", exc))
+            else:
+                self.messages.put(("model", (entry, scene)))
+
+        self.model_thread = threading.Thread(target=run, daemon=True)
+        self.model_thread.start()
+
+    def _show_model(self, entry: Entry, scene: Scene) -> None:
+        if self.model_window is None or not self.model_window.winfo_exists():
+            self.model_window = ModelWindow(self)
+        try:
+            self.model_window.show(scene)
+        except GLUnavailable as error:
+            # Sin contexto la ventana no sirve, y su HWND ya tiene un formato
+            # de píxel que no se puede cambiar: se descarta entera.
+            self.model_window.destroy()
+            self.model_window = None
+            self._append_log(t("log.preview_error", error=error))
+            self._set_status("status.gl_unavailable")
+            messagebox.showwarning(t("viewer.title"), t("dialog.gl_unavailable", error=error))
+            return
+        self._set_status(
+            "status.model",
+            name=entry.name,
+            parts=len(scene.parts),
+            vertices=scene.vertex_count,
+            triangles=scene.triangle_count,
+        )
 
     def _load_preview(self, entry: Entry, *, full_detail: bool = False) -> None:
         """Lee y decodifica la textura fuera del hilo de la interfaz.
@@ -707,6 +760,15 @@ class DarkstractorApp(tk.Tk):
                         width=image.header.width,
                         height=image.header.height,
                     )
+                elif kind == "model":
+                    entry, scene = payload
+                    self.preview_button.configure(state="normal")
+                    self._show_model(entry, scene)
+                elif kind == "model-error":
+                    self.preview_button.configure(state="normal")
+                    self._append_log(t("log.preview_error", error=payload))
+                    self._set_status("status.preview_failed")
+                    messagebox.showinfo(t("viewer.title"), str(payload))
                 elif kind == "preview-error":
                     self.preview_button.configure(state="normal")
                     if self.preview_window is not None and self.preview_window.winfo_exists():

@@ -33,6 +33,10 @@ from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
+from darkstractor.formats.object3d import column_major, node_transforms, transform_point, visuals
+from darkstractor import gl
+from darkstractor.gl import GLUnavailable
+from darkstractor.scene import load_scene, scene_from_model
 from darkstractor.formats.manifest import parse_manifest
 from darkstractor.formats.zlib_stream import (
     _HEADER_PATTERN,
@@ -873,7 +877,7 @@ def placeholders(template: str) -> set[tuple[str, str, str | None]]:
 
 #: Una clave del catálogo escrita como literal en el código.
 KEY_LITERAL = re.compile(
-    r"""["']((?:binary|cli|dds|dialog|error|gui|kind|log|note|preview|status|summary)\.[a-z0-9_]+)["']"""
+    r"""["']((?:binary|cli|dds|dialog|error|gui|kind|log|note|preview|status|summary|viewer)\.[a-z0-9_]+)["']"""
 )
 
 
@@ -1610,6 +1614,191 @@ class ModelExtractionTests(LanguageMixin, unittest.TestCase):
         model = members[0]
         self.assertEqual(estimate_output_bytes([model], auto_unpack=True), model.size * 4)
         self.assertEqual(estimate_output_bytes(members[1:], auto_unpack=True), sum(item.size for item in members[1:]))
+
+
+def sample_object(*, rotation: list[float] | None = None) -> BodObject:
+    """Un `.o3d` con un nodo movido, una pieza estática colgada de él, otra con
+    huesos y una tercera que solo es el nivel de detalle de la segunda."""
+    return BodObject(
+        "Object3D",
+        Skeleton=BodObject(
+            "Skeleton3D",
+            Children=[
+                BodObject(
+                    "Node3D",
+                    Name="Root",
+                    Position=BodVector([10.0, 0.0, 0.0]),
+                    Children=[
+                        BodObject(
+                            "Node3D",
+                            Name="Arm",
+                            Position=BodVector([0.0, 0.0, 5.0]),
+                            Rotation=BodVector(rotation or [0.0, 0.0, 90.0]),
+                        )
+                    ],
+                )
+            ],
+        ),
+        Visuals=[
+            BodObject("StaticMeshVisual", MeshName="statue", MeshID=0, RefNode="Arm"),
+            BodObject("SkinMeshVisual", MeshName="statue", MeshID=1, RefNode="Arm", LODMeshID=[1, 2]),
+            BodObject("SkinMeshVisual", MeshName="statue", MeshID=2, RefNode="Arm", LODMeshID=[2]),
+            BodObject("StaticMeshVisual", MeshName="elsewhere", MeshID=0, RefNode="Root"),
+        ],
+    )
+
+
+def statue_model() -> bytes:
+    return make_model(
+        [
+            make_submesh(skinned=False, positions=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], indices=[0, 1, 2], material="Stone"),
+            make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, material="Skin", bones=(("Bone_Head", 1),)),
+            make_submesh(skinned=True, positions=SQUARE[:3], indices=[0, 1, 2], material="SkinLod", bones=(("Bone_Head", 1),)),
+        ]
+    )
+
+
+class Object3DTests(unittest.TestCase):
+    def test_nodes_rotate_x_then_y_then_z_and_add_their_parent(self) -> None:
+        nodes = node_transforms(parse_bod(make_bod(sample_object())))
+        self.assertEqual(sorted(nodes), ["Arm", "Root"])
+        # 90° sobre Z lleva +X a +Y; luego se suman las dos posiciones.
+        point = transform_point(nodes["Arm"], (1.0, 0.0, 0.0))
+        for got, expected in zip(point, (10.0, 1.0, 5.0)):
+            self.assertAlmostEqual(got, expected, places=5)
+
+    def test_the_rotation_order_is_z_y_x(self) -> None:
+        # Con X primero: +Y gira a +Z con X=90 y después Z=90 no lo mueve.
+        nodes = node_transforms(parse_bod(make_bod(sample_object(rotation=[90.0, 0.0, 90.0]))))
+        point = transform_point(nodes["Arm"], (0.0, 1.0, 0.0))
+        for got, expected in zip(point, (10.0, 0.0, 6.0)):
+            self.assertAlmostEqual(got, expected, places=5)
+
+    def test_lists_the_visuals_without_their_lower_detail_meshes(self) -> None:
+        found = visuals(parse_bod(make_bod(sample_object())))
+        self.assertEqual(
+            [(item.kind, item.mesh_name, item.mesh_id, item.ref_node) for item in found],
+            [
+                ("StaticMeshVisual", "statue", 0, "Arm"),
+                ("SkinMeshVisual", "statue", 1, "Arm"),
+                ("StaticMeshVisual", "elsewhere", 0, "Root"),
+            ],
+        )
+
+    def test_column_major_is_what_opengl_expects(self) -> None:
+        matrix = node_transforms(parse_bod(make_bod(sample_object())))["Root"]
+        self.assertEqual(column_major(matrix)[12:15], (10.0, 0.0, 0.0))
+
+
+class SceneTests(LanguageMixin, unittest.TestCase):
+    def _members(self, name: str, variant: int = 0) -> list[Entry]:
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(
+            make_obp([(1, b"statue", make_bod(sample_object())), (2, b"statue", statue_model())], variant=variant)
+        )
+        return list_obp_members(Entry(f"{name}.", 0, source.stat().st_size, source, "upak-segment"))
+
+    def test_a_model_is_drawn_as_it_is_stored(self) -> None:
+        members = self._members("escena_modelo")
+        scene = load_scene(members[1])
+        self.assertEqual(scene.name, "statue.2")
+        self.assertEqual(len(scene.parts), 3)
+        self.assertTrue(all(part.transform is None for part in scene.parts))
+        self.assertEqual(scene.parts[0].bounds, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+        self.assertEqual(scene.vertex_count, 10)
+
+    def test_an_object_places_its_static_meshes_on_their_node(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                scene = load_scene(self._members(f"escena_objeto_{variant}", variant)[0])
+                self.assertEqual(scene.name, "statue.o3d")
+                self.assertEqual([part.label for part in scene.parts], ["statue #0: Stone", "statue #1: Skin"])
+                self.assertEqual(scene.missing, ["elsewhere #0"])
+                static, skinned = scene.parts
+                self.assertIsNotNone(static.transform)
+                self.assertIsNone(skinned.transform)
+                expected = (9.0, 0.0, 5.0, 10.0, 1.0, 6.0)
+                for got, wanted in zip(static.bounds, expected):
+                    self.assertAlmostEqual(got, wanted, places=5)
+
+    def test_an_object_without_meshes_says_so(self) -> None:
+        source = SCRATCH / "escena_vacia.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp([(1, b"empty", make_bod(BodObject("Object3D", Visuals=[])))]))
+        member = list_obp_members(Entry("escena_vacia.", 0, source.stat().st_size, source, "upak-segment"))[0]
+        with self.assertRaises(DarkstractorError):
+            load_scene(member)
+
+
+class ViewerTests(LanguageMixin, unittest.TestCase):
+    """Necesitan un contexto de OpenGL: se saltan si este equipo no lo da."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        try:
+            import tkinter
+
+            self.root = tkinter.Tk()
+        except Exception as error:  # noqa: BLE001 - sin pantalla no hay nada que probar
+            self.skipTest(f"Tk no disponible: {error}")
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        from darkstractor.viewer3d import ModelWindow
+
+        self.window = ModelWindow(self.root)
+        try:
+            self.window.ensure_context()
+        except GLUnavailable as error:
+            self.skipTest(f"OpenGL no disponible: {error}")
+
+    def _pixels(self) -> bytes:
+        import ctypes
+
+        window = self.window
+        window.update()
+        window._draw()
+        g = window.context.gl
+        width, height = window.surface.winfo_width(), window.surface.winfo_height()
+        buffer = (ctypes.c_ubyte * (width * height * 3))()
+        g.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1)
+        g.glReadPixels(0, 0, width, height, gl.GL_RGB, gl.GL_UNSIGNED_BYTE, ctypes.addressof(buffer))
+        self.assertEqual(g.glGetError(), gl.GL_NO_ERROR)
+        return bytes(buffer)
+
+    def _lit(self, pixels: bytes) -> int:
+        # El fondo tiene 15 de rojo; la malla gris, aun solo con la luz
+        # ambiente, pasa de 60.
+        return sum(1 for value in pixels[0::3] if value > 40)
+
+    def test_draws_a_model_and_hides_a_part(self) -> None:
+        model = parse_model(
+            make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Stone")])
+        )
+        self.window.show(scene_from_model("square.2", model))
+        self.assertEqual(self.window.info_var.get(), "4 vertices  •  2 triangles")
+        drawn = self._lit(self._pixels())
+        self.assertGreater(drawn, 100)
+        self.window.set_visible(0, False)
+        self.assertEqual(self._lit(self._pixels()), 0)
+        self.assertIn("0 of 4 vertices", self.window.info_var.get())
+
+    def test_wireframe_draws_fewer_pixels_than_solid(self) -> None:
+        model = parse_model(
+            make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Stone")])
+        )
+        self.window.show(scene_from_model("square.2", model))
+        solid = self._lit(self._pixels())
+        self.window.toggle_wireframe()
+        wire = self._lit(self._pixels())
+        self.assertGreater(wire, 0)
+        self.assertLess(wire, solid)
+
+    def test_texts_follow_the_language(self) -> None:
+        set_language("es")
+        self.window.apply_language()
+        self.assertEqual(self.window.frame_button.cget("text"), "Encuadrar")
+        self.assertEqual(self.window.mode_button.cget("text"), "Alambre")
 
 
 if __name__ == "__main__":

@@ -65,9 +65,25 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
   why it got no `.obj`. The free-space reserve counts the `.obj`, which takes on average one and a
   half times the size of its `.2`. All 7,622 models under `media/` convert without errors; the
   largest, 29 MB, in about a second.
+- A 3D viewer for `.2` models and `.o3d` objects: double-click one, or select it and press
+  **View**. It draws with OpenGL 1.1 through `ctypes` (`user32`, `gdi32` and `opengl32`, with a
+  WGL context on the window of a Tk frame), so it still needs nothing outside the standard
+  library. The vertex buffers of the `.2` go to OpenGL as they are, with their stride, compiled
+  once into display lists: the largest scene in the game, 373,000 vertices in 155 parts, turns
+  at a millisecond per frame on a desktop card. Reading and parsing happen on a worker thread;
+  only the upload runs on the interface thread. The left button rotates, the right button pans,
+  the wheel zooms, **Frame** brings the model back into view and **Wireframe** toggles with
+  **Solid**; the list on the right hides or shows each part, and the footer counts the vertices
+  and triangles shown and names the OpenGL renderer. An `.o3d` is assembled as the game does
+  it: each static mesh is moved onto its node with `Position` and `Rotation`, whose order —
+  X, then Y, then Z — was worked out by matching 2,518 bones against the bind matrices in the
+  `.2` files. If no OpenGL context can be created, a message says so and suggests extracting
+  the model to get its `.obj`. Texts in English and Spanish.
 
 ### Changed
 
+- **View image** is now **View**: the same button opens a texture in the preview and a model or
+  an object in the 3D viewer.
 - English is now the default language of the interface, also for existing installations: a
   `config.json` written by an earlier version has no saved language, so the GUI opens in English
   until Spanish is picked from the **Language** selector.

@@ -31,6 +31,9 @@ out into the output folder you pick, and the game files are left exactly as they
   is read; the `.2` files under `maps/` use other variants and are not.
 - Converts every extracted `.2` model to Wavefront OBJ, with a `.mtl` that points to the colour
   texture of each material, so it opens in Blender or any other 3D tool.
+- Shows `.2` models and `.o3d` objects in a 3D viewer inside the interface, drawn with OpenGL
+  through `ctypes`: rotate, pan and zoom with the mouse, solid or wireframe, and every part can
+  be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
 - Interface, command line and messages in English or Spanish, switchable while it runs.
 - Requires no QuickBMS, no offzip and no external Python packages.
@@ -60,8 +63,11 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
 3. Filter or select resources in the list on the right.
 4. Press **Open package** — or double-click — to view and select its DDS files, models,
    materials and other internal files.
-5. Double-click a DDS — or select it and press **View image** — to look at it before deciding.
-   The preview opens on a reduced version; **Full detail** decodes it at up to 2048 px.
+5. Double-click a DDS, a `.2` model or an `.o3d` object — or select it and press **View** — to
+   look at it before deciding. A texture opens on a reduced version; **Full detail** decodes it
+   at up to 2048 px. A model or an object opens in the 3D viewer: the left button rotates it,
+   the right button pans, the wheel zooms, **Frame** brings it back into view, **Wireframe**
+   shows its triangles, and each part on the right can be ticked off to hide it.
 6. Choose the output folder and press **Extract selection**.
 
 The **Split internal resources** option extracts each member under its own name. Turning it off
@@ -124,6 +130,11 @@ python -m darkstractor --lang es --help
 
 ## Known limitations
 
+- The 3D viewer needs OpenGL, which every Windows has: with a graphics driver it uses the card,
+  and without one Microsoft's software renderer, which is slow on large scenery. If no context
+  can be created at all, the viewer says so and suggests extracting the model to get its OBJ.
+  It shows the rest pose, without animations, and an `.o3d` only draws the meshes that live in
+  its own package: the rest are counted under the view.
 - Models come out as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so bones,
   weights and animations are not carried over, and there is no FBX or GLB export. Static meshes
   are written in the space of the node they hang from, as the `.2` stores them: a model made of

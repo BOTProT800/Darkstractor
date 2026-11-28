@@ -10,7 +10,7 @@ Each entry states whether the component **is redistributed inside this repositor
 ## Redistribution status
 
 **This repository redistributes no third-party binaries or code.** Verified on 2026-08-26,
-re-checked on 2026-08-27 and again on 2026-11-01, through three separate checks:
+re-checked on 2026-08-27, on 2026-11-01 and again on 2026-11-27, through three separate checks:
 
 - `git ls-files` across the whole tree: every tracked file is original code, documentation or
   configuration. There is no `vendor/` or `tools/` directory, and no binaries.
@@ -18,7 +18,10 @@ re-checked on 2026-08-27 and again on 2026-11-01, through three separate checks:
   rules of the form `!path/something.exe` forcing an executable to be tracked.
 - [pyproject.toml](pyproject.toml): `dependencies = []`. Every `import` in the package resolves
   to the Python standard library (`zlib`, `struct`, `tkinter`, `pathlib`, `threading`, `shutil`,
-  `argparse`...).
+  `argparse`, `ctypes`...).
+- The 3D viewer added on 2026-11-27 calls `user32.dll`, `gdi32.dll` and `opengl32.dll` through
+  `ctypes`. They are part of Windows, loaded from the system at run time: nothing of them is
+  tracked or shipped, and the graphics driver behind `opengl32.dll` is the user's own.
 
 No third-party code is therefore linked or combined with our own, and the choice of the MIT
 License conflicts with no external license in the current state of the tree.
@@ -305,6 +308,78 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   on export; and, for the `.mtl`, `newmtl`, `Ka`, `Kd`, `Ks`, `d`, `illum` and `map_Kd`, with
   `illum 1` as plain diffuse shading. How the game's own axes, winding and V coordinate map onto
   OBJ was measured on the installed game, not taken from these pages.
+
+### OpenGL 1.1 specification
+
+- **Author(s):** Mark Segal and Kurt Akeley, edited by Chris Frazier, as stated on the cover
+  of the document; published by Silicon Graphics, Inc., and now hosted by the Khronos Group.
+- **Source:** "The OpenGL Graphics System: A Specification (Version 1.1)", 4 March 1997,
+  https://registry.khronos.org/OpenGL/specs/gl/glspec11.pdf (reachable, checked 2026-11-27).
+- **License:** the document carries "Copyright (c) 1992-1997 Silicon Graphics, Inc." and a
+  notice that forbids copying it without written consent. Nothing of its text was copied: only
+  the interface it describes is used, so it imposes nothing on our code.
+- **Verified in:** nothing verifiable in the repo — only the specification was read.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/gl.py](darkstractor/gl.py) and
+  [darkstractor/viewer3d.py](darkstractor/viewer3d.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** section 2.8, "Vertex Arrays": `VertexPointer`, `NormalPointer` and
+  `TexCoordPointer` take a stride, which is what lets the viewer hand the `.2` buffers to
+  OpenGL without rearranging a single vertex, and `DrawElements` draws them from the `uint16`
+  indices as stored. It also settled what OpenGL 1.1 offers on its own — display lists,
+  fixed-function lighting, polygon modes — so that the viewer works with the software
+  renderer that every Windows ships.
+
+### Khronos OpenGL Registry and EXT_texture_compression_s3tc
+
+- **Author(s):** The Khronos Group Inc. (the registry); the extension specification is
+  maintained in the same registry.
+- **Source:** https://github.com/KhronosGroup/OpenGL-Registry (`xml/gl.xml`) and
+  https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_compression_s3tc.txt
+  (version 1.6, 15 July 2013), both reachable and on topic, checked 2026-11-27.
+- **License:** `gl.xml` declares `SPDX-License-Identifier: Apache-2.0` in its header, a
+  permissive license compatible with MIT. The extension text states no license that was
+  checked. Nothing of either was copied.
+- **Verified in:** nothing verifiable in the repo — the files were read online.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** the constants at the top of [darkstractor/gl.py](darkstractor/gl.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** a cross-check of the numeric values of the OpenGL constants the viewer
+  uses, and from the extension the four S3TC formats (`0x83F0` to `0x83F3`), that they are
+  uploaded with `CompressedTexImage2D` — OpenGL 1.3 or `ARB_texture_compression`, so the
+  function has to be fetched at run time — and that DXT1 blocks take 8 bytes and DXT3 and DXT5
+  blocks 16.
+
+### Microsoft documentation of WGL and the pixel format
+
+- **Author(s):** Microsoft.
+- **Source:** Microsoft Learn, the pages for `PIXELFORMATDESCRIPTOR`, `ChoosePixelFormat`,
+  `SetPixelFormat`, `SwapBuffers`, `wglCreateContext`, `wglMakeCurrent` and
+  `wglGetProcAddress` under https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
+  (all reachable and on topic, checked 2026-11-27). The layout of `PIXELFORMATDESCRIPTOR`, the
+  `PFD_*` flags and the OpenGL 1.1 constants were also read from the Windows SDK headers
+  installed on the development machine (`um/wingdi.h` and `um/gl/GL.h`, SDK 10.0.26100.0).
+- **License:** **the license of the documentation has not been verified**; the pages showed no
+  license footer. `GL.h` carries a Silicon Graphics notice that forbids copying the file: it was
+  not copied. Only the values of the constants and the structure layout, which are the
+  interface of Windows itself, are used.
+- **Verified in:** nothing verifiable in the repo — the pages were read online and the headers
+  on the development machine; neither is tracked here.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/gl.py](darkstractor/gl.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** how to put an OpenGL context on the window of a Tk frame: which DLL each
+  function lives in (`ChoosePixelFormat`, `SetPixelFormat` and `SwapBuffers` in `gdi32`, the
+  `wgl*` functions in `opengl32`), that a window's pixel format can be set only once — which
+  is why the viewer throws away its window when the context fails — that the pixel format has
+  to be chosen before `wglCreateContext`, and that functions beyond OpenGL 1.1 are reached
+  through `wglGetProcAddress` with a context current.
 
 ## History
 
