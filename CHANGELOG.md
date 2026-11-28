@@ -44,6 +44,16 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
   saved choice; help, messages and errors follow it. What an extraction writes does not depend on
   the language: generated names such as `archivo_00000`, `sin_nombre` or the default
   `extraccion` folder stay the same in both.
+- Readers for the game's model geometry and property trees, worked out from the installed game
+  with no external source. `darkstractor/formats/model.py` reads a `.2` into its submeshes, each
+  with its materials, its bone palette, its `uint16` indices and its vertices as bytes with their
+  stride: the 92-byte layout of skinned meshes, split into four streams, and the 60-byte layout of
+  static ones, with the optional 16-byte stream they sometimes carry. Checked against the game:
+  all 7,622 models under `media/` are read, and 7,507 of them (98.5 %) have finite positions and
+  UVs within ±64; the rest are scenery with heavily tiled UVs. The `.2` files under `maps/` use
+  other variants and are rejected with a clear message. `darkstractor/formats/bod.py` turns the
+  BOD trees of `.o3d` and `.bmat` files into dictionaries: all 11,980 `.o3d` and 20,064 `.bmat`
+  in the game are read to the last byte.
 
 ### Changed
 

@@ -26,6 +26,9 @@ out into the output folder you pick, and the game files are left exactly as they
 - Copies `.bik` videos, subtitles and auxiliary files.
 - Previews DDS textures inside the interface, without extracting them: DXT1, DXT3, DXT5, BC4,
   BC5 and the uncompressed layouts, with colour, opaque and alpha-only views.
+- Understands the `.2` model geometry — submeshes, materials, bone palettes and vertex streams —
+  and the BOD property trees of `.o3d` objects and `.bmat` materials. Every model under `media/`
+  is read; the `.2` files under `maps/` use other variants and are not.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
 - Interface, command line and messages in English or Spanish, switchable while it runs.
 - Requires no QuickBMS, no offzip and no external Python packages.

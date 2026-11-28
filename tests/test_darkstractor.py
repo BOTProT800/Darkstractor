@@ -28,7 +28,9 @@ from darkstractor.i18n import (
 )
 from darkstractor.locales import en, es
 from darkstractor.formats.bnk import parse_bank_media
+from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
+from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.manifest import parse_manifest
 from darkstractor.formats.zlib_stream import (
     _HEADER_PATTERN,
@@ -1072,6 +1074,384 @@ class CliLanguageTests(LanguageMixin, unittest.TestCase):
         code, _out, err = self._run("--lang", "fr", "scan")
         self.assertEqual(code, 2)
         self.assertIn("--lang", err)
+
+
+class BodObject:
+    """Objeto de un árbol BOD sintético: clase y propiedades en orden."""
+
+    def __init__(self, cls: str, **properties: object) -> None:
+        self.cls = cls
+        self.properties = properties
+
+
+class BodVector(list):
+    """Lista que se escribe como vector (tipo 0B) y no como contenedor."""
+
+
+class BodMap(dict):
+    """Diccionario que se escribe como contenedor con claves (tipo 09, 01)."""
+
+
+def make_bod(root: BodObject, *, declared_strings: int | None = None) -> bytes:
+    """Serializa un árbol BOD como lo hace el juego, con sus cadenas internadas."""
+    strings: list[str] = []
+    next_id = [0]
+    body = bytearray()
+
+    def string(text: str) -> None:
+        if text in strings:
+            body.extend(b"\x00" + struct.pack("<I", strings.index(text)))
+            return
+        strings.append(text)
+        raw = text.encode("utf-8")
+        body.extend(b"\x01" + bytes(8) + struct.pack("<H", len(raw)) + raw)
+
+    def obj(item: BodObject) -> None:
+        body.append(1)
+        string(item.cls)
+        body.extend(struct.pack("<I", len(item.properties)))
+        for name, value in item.properties.items():
+            string(name)
+            write(value)
+
+    def write(value: object) -> None:
+        if isinstance(value, bool):
+            body.extend(b"\x04" + bytes([value]))
+        elif isinstance(value, int):
+            body.extend(b"\x02" + struct.pack("<i", value))
+        elif isinstance(value, float):
+            body.extend(b"\x03" + struct.pack("<f", value))
+        elif isinstance(value, str):
+            body.append(0x0F)
+            string(value)
+        elif isinstance(value, BodRef):
+            body.extend(b"\xff" + struct.pack("<I", value.ident))
+        elif isinstance(value, BodObject):
+            body.extend(b"\x07" + struct.pack("<I", next_id[0]))
+            next_id[0] += 1
+            obj(value)
+        elif isinstance(value, BodVector):
+            body.extend(b"\x0b" + struct.pack("<I", len(value)))
+            for item in value:
+                write(item)
+        elif isinstance(value, BodMap):
+            body.extend(b"\x09" + struct.pack("<I", len(value)) + b"\x01")
+            for key, item in value.items():
+                write(key)
+                write(item)
+        elif isinstance(value, list):
+            body.extend(b"\x09" + struct.pack("<I", len(value)) + b"\x00")
+            for item in value:
+                write(item)
+        else:
+            raise TypeError(value)
+
+    obj(root)
+    count = len(strings) if declared_strings is None else declared_strings
+    return b"BOD\xfd" + struct.pack("<HHII", 4, 1, count, 0) + bytes(body)
+
+
+def sample_material() -> BodObject:
+    """Un `.bmat` como el de la máscara de Death, recortado."""
+    return BodObject(
+        "Material",
+        Name="Base_MaskA01",
+        ShaderName="d2_character",
+        Parameters=BodMap(
+            {
+                "SpecularColor1": BodObject(
+                    "Vector4Parameter", Value=BodVector([1.0, 1.0, 1.0, 1.0]), Name="SpecularColor1"
+                ),
+                "DiffuseMap1": BodObject(
+                    "TextureParameter", Value="Base_Mask_Diff", UAddressMode=0, Name="DiffuseMap1"
+                ),
+                "NormalMap1": BodObject(
+                    "TextureParameter", Value="base_mask_norm", SRGBTexture=False, Name="NormalMap1"
+                ),
+            }
+        ),
+    )
+
+
+class BodTests(LanguageMixin, unittest.TestCase):
+    def test_reads_a_material_into_a_dict(self) -> None:
+        tree = parse_bod(make_bod(sample_material()))
+        self.assertEqual(tree[CLASS_KEY], "Material")
+        self.assertEqual(tree["Name"], "Base_MaskA01")
+        self.assertEqual(tree["ShaderName"], "d2_character")
+        parameters = tree["Parameters"]
+        self.assertEqual(list(parameters), ["SpecularColor1", "DiffuseMap1", "NormalMap1"])
+        self.assertEqual(parameters["DiffuseMap1"][CLASS_KEY], "TextureParameter")
+        self.assertEqual(parameters["DiffuseMap1"]["Value"], "Base_Mask_Diff")
+        self.assertEqual(parameters["DiffuseMap1"]["UAddressMode"], 0)
+        self.assertIs(parameters["NormalMap1"]["SRGBTexture"], False)
+        self.assertEqual(parameters["SpecularColor1"]["Value"], [1.0, 1.0, 1.0, 1.0])
+
+    def test_repeated_strings_are_cited_by_their_number(self) -> None:
+        data = make_bod(sample_material())
+        # "Name" sale cuatro veces y solo se define una: las demás son citas.
+        self.assertEqual(data.count(b"\x04\x00Name"), 1)
+        self.assertEqual(parse_bod(data)["Parameters"]["NormalMap1"]["Name"], "NormalMap1")
+
+    def test_lists_vectors_and_numbers(self) -> None:
+        root = BodObject(
+            "Object3D",
+            Skeleton=BodObject(
+                "Skeleton3D",
+                Children=[
+                    BodObject("Node3D", Name="Bone_Head", Position=BodVector([0.0, -1.5, 32.25])),
+                    BodObject("Node3D", Name="Bone_Jaw", Rotation=BodVector([90.0, 0.0, -45.0])),
+                ],
+            ),
+            Visuals=[BodObject("SkinMeshVisual", MeshName="death_head", MeshID=3, LODMeshID=[3])],
+        )
+        tree = parse_bod(make_bod(root))
+        children = tree["Skeleton"]["Children"]
+        self.assertEqual([child["Name"] for child in children], ["Bone_Head", "Bone_Jaw"])
+        self.assertEqual(children[0]["Position"], [0.0, -1.5, 32.25])
+        self.assertEqual(children[1]["Rotation"], [90.0, 0.0, -45.0])
+        self.assertEqual(tree["Visuals"][0]["MeshID"], 3)
+        self.assertEqual(tree["Visuals"][0]["LODMeshID"], [3])
+
+    def test_references_point_to_an_object_already_read(self) -> None:
+        root = BodObject(
+            "Object3D",
+            Bodies=[BodObject("RigidBody", Name="Root")],
+            Ragdoll=BodObject("RagdollMapper", RootBody=BodRef(0)),
+        )
+        document = read_bod(make_bod(root))
+        reference = document.root["Ragdoll"]["RootBody"]
+        self.assertEqual(reference, BodRef(0))
+        self.assertEqual(document.resolve(reference)["Name"], "Root")
+        self.assertIs(document.resolve(reference), document.root["Bodies"][0])
+
+    def test_rejects_what_does_not_add_up(self) -> None:
+        good = make_bod(sample_material())
+        cases = {
+            "signature": b"XOD\xfd" + good[4:],
+            "trailing bytes": good + b"\x00",
+            "string count": make_bod(sample_material(), declared_strings=3),
+            "truncated": good[:-3],
+            "unknown type": good.replace(b"\x02\x00\x00\x00\x00", b"\x55\x00\x00\x00\x00", 1),
+        }
+        for label, data in cases.items():
+            with self.subTest(label), self.assertRaises(FormatError):
+                parse_bod(data)
+
+    def test_errors_follow_the_language(self) -> None:
+        set_language("es")
+        with self.assertRaisesRegex(FormatError, "firma BOD"):
+            parse_bod(b"nada")
+
+
+def bod_name(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return b"\xff" + struct.pack("<H", len(raw)) + raw
+
+
+def make_submesh(
+    *,
+    skinned: bool,
+    positions: list[tuple[float, float, float]],
+    indices: list[int],
+    material: str = "Base_MaskA01",
+    bones: tuple[tuple[str, int], ...] = (),
+    extra: int = 0,
+    vertex_format: int | None = None,
+    index_width: int = 2,
+) -> dict[str, object]:
+    return {
+        "skinned": skinned,
+        "positions": positions,
+        "indices": indices,
+        "material": material,
+        "bones": bones,
+        "extra": extra,
+        "format": vertex_format if vertex_format is not None else (64 if skinned else 60),
+        "index_width": index_width,
+    }
+
+
+def vertex_normal(index: int) -> tuple[float, float, float]:
+    return ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))[index % 3]
+
+
+def vertex_uv(index: int) -> tuple[float, float]:
+    # La V va guardada negativa, como en el juego.
+    return (0.125 * index, -0.25 * index)
+
+
+def make_model(submeshes: list[dict[str, object]], *, geometry_shift: int = 0) -> bytes:
+    """`.2` sintético con los flujos que usa el juego para cada tipo de submalla."""
+    count = len(submeshes)
+    blocks: list[bytes] = []
+    for spec in submeshes:
+        positions = spec["positions"]
+        vertices = len(positions)
+        indices = spec["indices"]
+        block = bytearray(struct.pack("<II", 2 * len(indices), spec["index_width"]))
+        block += struct.pack(f"<{len(indices)}H", *indices)
+        if spec["skinned"]:
+            for index in range(vertices):
+                block += struct.pack("<4f", *vertex_uv(index), 0.0, 0.0) + b"\xff" * 4
+            for index, position in enumerate(positions):
+                normal = vertex_normal(index)
+                block += struct.pack("<I", 1)
+                block += struct.pack("<4f", *position, 1.0)
+                block += struct.pack("<4f", *normal, normal[2])
+                block += struct.pack("<4f", 1.0, 0.0, 0.0, 1.0)
+            block += struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) * vertices
+            block += bytes(4 * vertices)
+        else:
+            for position in positions:
+                block += struct.pack("<3f", *position)
+            for index in range(vertices):
+                block += struct.pack("<3f", *vertex_normal(index))
+                block += struct.pack("<4f", 1.0, 0.0, 0.0, 1.0)
+                block += struct.pack("<4f", *vertex_uv(index), 0.0, 0.0) + b"\xff" * 4
+            block += bytes(16 * spec["extra"])
+        blocks.append(bytes(block))
+
+    records = bytearray()
+    cursor = 0
+    for spec, block in zip(submeshes, blocks):
+        vertices = len(spec["positions"])
+        bones = spec["bones"]
+        records.append(1 if spec["skinned"] else 0)
+        first, second = (1, len(bones)) if spec["skinned"] else (2, 1)
+        records += struct.pack("<5I", vertices, spec["format"], cursor + 8, first, second)
+        records += struct.pack("<6f", -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+        for name, global_index in bones:
+            records += bod_name(name) + struct.pack("<16f", *range(16)) + struct.pack("<I", global_index)
+        records += bod_name(spec["material"])
+        part = 0 if spec["skinned"] else -1
+        records += struct.pack("<6i", part, 0, vertices, 0, len(spec["indices"]), 0)
+        cursor += len(block)
+
+    head = bytearray()
+    head += struct.pack("<II", count, count)
+    head += struct.pack(f"<{count}I", *(len(spec["indices"]) for spec in submeshes))
+    head += struct.pack("<I", count)
+    head += struct.pack(
+        f"<{count}i",
+        *(len(spec["positions"]) * (1 if spec["skinned"] else -1) for spec in submeshes),
+    )
+    head += struct.pack("<i", -count)
+    for spec in submeshes:
+        extra = spec["extra"]
+        head += struct.pack("<If", extra, 0.5 if extra else 0.0)
+    geometry = 4 + len(head) + len(records)
+    return (
+        struct.pack("<I", geometry + geometry_shift) + bytes(head) + bytes(records) + b"".join(blocks)
+    )
+
+
+#: Dos triángulos que forman un cuadrado de lado 2 en el plano z = 5.
+SQUARE = [(-1.0, -1.0, 5.0), (1.0, -1.0, 5.0), (1.0, 1.0, 5.0), (-1.0, 1.0, 5.0)]
+SQUARE_INDICES = [0, 1, 2, 0, 2, 3]
+
+
+class ModelTests(LanguageMixin, unittest.TestCase):
+    def _sample(self) -> bytes:
+        return make_model(
+            [
+                make_submesh(
+                    skinned=True,
+                    positions=SQUARE,
+                    indices=SQUARE_INDICES,
+                    material="Base_EyesA01",
+                    bones=(("Bone_Head", 208), ("Bone_Jaw", 209)),
+                ),
+                make_submesh(
+                    skinned=False,
+                    positions=[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 20.0, -3.0)],
+                    indices=[0, 1, 2],
+                    material="Portal",
+                    extra=3,
+                ),
+                make_submesh(
+                    skinned=True,
+                    positions=SQUARE[:3],
+                    indices=[2, 1, 0],
+                    material="Base_HairA01",
+                    bones=(("Bone_Head", 208), ("Bone_Neck", 207)),
+                ),
+            ]
+        )
+
+    def test_reads_skinned_and_static_submeshes(self) -> None:
+        data = self._sample()
+        self.assertTrue(looks_like_model(data))
+        model = parse_model(data)
+        self.assertEqual(len(model.submeshes), 3)
+        self.assertEqual(model.vertex_count, 10)
+        self.assertEqual(model.triangle_count, 4)
+        skinned, static, hair = model.submeshes
+        self.assertTrue(skinned.skinned)
+        self.assertFalse(static.skinned)
+        self.assertEqual([skinned.material, static.material, hair.material], ["Base_EyesA01", "Portal", "Base_HairA01"])
+        self.assertEqual(struct.unpack("<6H", skinned.indices), tuple(SQUARE_INDICES))
+        self.assertEqual(static.materials[0].part, -1)
+        self.assertEqual(static.materials[0].index_count, 3)
+
+    def test_vertices_come_as_bytes_with_their_stride(self) -> None:
+        skinned, static, _hair = parse_model(self._sample()).submeshes
+        self.assertEqual((skinned.positions.stride, skinned.normals.stride, skinned.uvs.stride), (52, 52, 20))
+        self.assertEqual((static.positions.stride, static.normals.stride, static.uvs.stride), (12, 48, 48))
+        for submesh, positions in ((skinned, SQUARE), (static, [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 20.0, -3.0)])):
+            with self.subTest(skinned=submesh.skinned):
+                self.assertIsInstance(submesh.positions.data, bytes)
+                for axis in range(3):
+                    self.assertEqual(list(submesh.positions.column(axis)), [point[axis] for point in positions])
+                count = len(positions)
+                for axis in range(3):
+                    self.assertEqual(
+                        list(submesh.normals.column(axis)), [vertex_normal(index)[axis] for index in range(count)]
+                    )
+                self.assertEqual(list(submesh.uvs.column(0)), [vertex_uv(index)[0] for index in range(count)])
+                self.assertEqual(list(submesh.uvs.column(1)), [vertex_uv(index)[1] for index in range(count)])
+                # El primer vértice está al principio de los bytes, como espera glVertexPointer.
+                self.assertEqual(struct.unpack_from("<3f", submesh.positions.data, 0), positions[0])
+
+    def test_bones_are_shared_between_palettes(self) -> None:
+        model = parse_model(self._sample())
+        self.assertEqual([(bone.name, bone.index) for bone in model.bones], [("Bone_Head", 208), ("Bone_Jaw", 209), ("Bone_Neck", 207)])
+        self.assertEqual(model.submeshes[0].bones, [0, 1])
+        self.assertEqual(model.submeshes[1].bones, [])
+        self.assertEqual(model.submeshes[2].bones, [0, 2])
+        self.assertEqual(model.bones[0].inverse_bind, tuple(float(value) for value in range(16)))
+
+    def test_bounds_come_from_the_vertices(self) -> None:
+        model = parse_model(self._sample())
+        self.assertEqual(model.submeshes[0].bounds(), (-1.0, -1.0, 5.0, 1.0, 1.0, 5.0))
+        self.assertEqual(model.bounds(), (-1.0, -1.0, -3.0, 10.0, 20.0, 5.0))
+
+    def test_rejects_what_does_not_add_up(self) -> None:
+        good = make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)
+        cases = {
+            "index outside the vertices": make_model(
+                [make_submesh(skinned=False, positions=SQUARE, indices=[0, 1, 4])]
+            ),
+            "maps format": make_model(
+                [make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, vertex_format=68)]
+            ),
+            "four-byte indices": make_model(
+                [make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, index_width=4)]
+            ),
+            "header end": make_model([good], geometry_shift=4),
+            "truncated": make_model([good])[:-1],
+            "trailing block bytes": make_model([good]) + b"\x00" * 4,
+            "not a model": b"\x00" * 64,
+        }
+        for label, data in cases.items():
+            with self.subTest(label), self.assertRaises(FormatError):
+                parse_model(data)
+
+    def test_errors_follow_the_language(self) -> None:
+        set_language("es")
+        data = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, vertex_format=68)])
+        with self.assertRaisesRegex(FormatError, "no se leen"):
+            parse_model(data)
 
 
 if __name__ == "__main__":
