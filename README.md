@@ -29,6 +29,8 @@ out into the output folder you pick, and the game files are left exactly as they
 - Understands the `.2` model geometry — submeshes, materials, bone palettes and vertex streams —
   and the BOD property trees of `.o3d` objects and `.bmat` materials. Every model under `media/`
   is read; the `.2` files under `maps/` use other variants and are not.
+- Converts every extracted `.2` model to Wavefront OBJ, with a `.mtl` that points to the colour
+  texture of each material, so it opens in Blender or any other 3D tool.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
 - Interface, command line and messages in English or Spanish, switchable while it runs.
 - Requires no QuickBMS, no offzip and no external Python packages.
@@ -110,8 +112,8 @@ python -m darkstractor --lang es --help
 
 - `media.upak`, `maps.upak` → named internal resources; the whole `.bod` when the variant has no
   table, or the raw `.obp`.
-- Type 1 → `.o3d`; type 2 → native `.2` model; type 4 → collision data (sometimes a Havok
-  tagfile); type 5 → `.bmat`; type 6 → `.dds`.
+- Type 1 → `.o3d`; type 2 → native `.2` model plus `<name>.obj` and `<name>.mtl` next to it;
+  type 4 → collision data (sometimes a Havok tagfile); type 5 → `.bmat`; type 6 → `.dds`.
 - Type 8 → `.anm`; type 9 → `.bnk`; type 12 → `.gfx`; types 11/15/20 → `.smf`, `.sam` and `.loc`.
 - `anim_streams.upak` → numbered zlib streams; the extension identifiable from the header is
   preserved.
@@ -122,8 +124,15 @@ python -m darkstractor --lang es --help
 
 ## Known limitations
 
-- Models are kept as `.2` and objects as `.o3d`. They are not converted to FBX/GLB, and skeletons
-  or weights are not rebuilt.
+- Models come out as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so bones,
+  weights and animations are not carried over, and there is no FBX or GLB export. Static meshes
+  are written in the space of the node they hang from, as the `.2` stores them: a model made of
+  several pieces that its `.o3d` moves into place — gibs, about a quarter of the scenery — comes
+  out with those pieces stacked at the origin. Characters, weapons and most objects are not
+  affected.
+- The `.mtl` names the colour texture as a `.dds` file in the same folder. It is found there when
+  the texture lives in the same package as the model and that package was extracted too;
+  otherwise extract the texture by name. The `.2` files under `maps/` are not converted.
 - `.wem` files stay in the original Wwise format. To interpret them by event or to play dynamic
   music, wwiser and vgmstream are recommended.
 - The preview draws DDS textures only, and never above 2048 px on a side: larger textures (the

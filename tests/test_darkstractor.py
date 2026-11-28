@@ -30,7 +30,9 @@ from darkstractor.locales import en, es
 from darkstractor.formats.bnk import parse_bank_media
 from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
+from darkstractor.formats.material import diffuse_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
+from darkstractor.formats.obj import write_mtl, write_obj
 from darkstractor.formats.manifest import parse_manifest
 from darkstractor.formats.zlib_stream import (
     _HEADER_PATTERN,
@@ -43,6 +45,7 @@ from darkstractor.models import Entry
 from darkstractor.settings import load_settings, resolve_collision, save_settings
 from darkstractor.service import (
     destination_for,
+    estimate_output_bytes,
     estimate_source_bytes,
     extract_entries,
     kind_label,
@@ -1452,6 +1455,161 @@ class ModelTests(LanguageMixin, unittest.TestCase):
         data = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, vertex_format=68)])
         with self.assertRaisesRegex(FormatError, "no se leen"):
             parse_model(data)
+
+
+def obj_lines(text: str, tag: str) -> list[list[str]]:
+    return [line.split()[1:] for line in text.splitlines() if line.split()[:1] == [tag]]
+
+
+class MaterialTests(unittest.TestCase):
+    def test_finds_the_colour_texture(self) -> None:
+        tree = parse_bod(make_bod(sample_material()))
+        self.assertEqual(diffuse_texture(tree), "Base_Mask_Diff")
+        self.assertEqual(
+            texture_parameters(tree), {"DiffuseMap1": "Base_Mask_Diff", "NormalMap1": "base_mask_norm"}
+        )
+
+    def test_falls_back_to_other_diffuse_parameters(self) -> None:
+        tree = parse_bod(
+            make_bod(
+                BodObject(
+                    "Material",
+                    Parameters=BodMap(
+                        {
+                            "DiffuseTiling": BodObject("FloatParameter", Value=2.0),
+                            "DiffuseMap2": BodObject("TextureParameter", Value="layer_two"),
+                        }
+                    ),
+                )
+            )
+        )
+        self.assertEqual(diffuse_texture(tree), "layer_two")
+        self.assertIsNone(diffuse_texture({"Parameters": {}}))
+        self.assertIsNone(diffuse_texture({}))
+
+
+class ObjExportTests(unittest.TestCase):
+    def _export(self, model_data: bytes) -> str:
+        stream = io.StringIO()
+        write_obj(parse_model(model_data), stream, label="death head", mtllib="death_head.mtl")
+        return stream.getvalue()
+
+    def test_turns_z_up_into_y_up_and_flips_the_winding(self) -> None:
+        text = self._export(
+            make_model([make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, bones=(("Bone_Head", 1),))])
+        )
+        self.assertIn("mtllib death_head.mtl", text)
+        vertices = [tuple(float(value) for value in line) for line in obj_lines(text, "v")]
+        self.assertEqual(vertices, [(x, z, -y) for x, y, z in SQUARE])
+        uvs = [tuple(float(value) for value in line) for line in obj_lines(text, "vt")]
+        self.assertEqual(uvs, [(vertex_uv(index)[0], -vertex_uv(index)[1]) for index in range(4)])
+        normals = [tuple(float(value) for value in line) for line in obj_lines(text, "vn")]
+        self.assertEqual(normals[0], (0.0, 1.0, -0.0))
+        # El juego guarda los triángulos en sentido horario: en OBJ van al revés.
+        self.assertEqual(obj_lines(text, "f"), [["1/1/1", "3/3/3", "2/2/2"], ["1/1/1", "4/4/4", "3/3/3"]])
+
+    def test_each_submesh_is_its_own_group_with_its_material(self) -> None:
+        text = self._export(
+            make_model(
+                [
+                    make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="03 - Default"),
+                    make_submesh(skinned=False, positions=SQUARE[:3], indices=[0, 1, 2], material="Portal"),
+                ]
+            )
+        )
+        self.assertEqual(obj_lines(text, "g"), [["death_head_00"], ["death_head_01"]])
+        self.assertEqual(obj_lines(text, "usemtl"), [["03_-_Default"], ["Portal"]])
+        # Los índices del segundo grupo siguen a los cuatro vértices del primero.
+        self.assertEqual(obj_lines(text, "f")[-1], ["5/5/5", "7/7/7", "6/6/6"])
+
+    def test_non_finite_values_are_written_as_zero(self) -> None:
+        data = bytearray(make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))
+        geometry = struct.unpack_from("<I", data, 0)[0]
+        first_position = geometry + 8 + 2 * len(SQUARE_INDICES)
+        struct.pack_into("<f", data, first_position, float("nan"))
+        text = self._export(bytes(data))
+        self.assertNotIn("nan", text)
+        self.assertEqual(obj_lines(text, "v")[0][0], "0")
+
+    def test_the_mtl_points_to_the_colour_texture(self) -> None:
+        stream = io.StringIO()
+        write_mtl({"Base_MaskA01": "Base_Mask_Diff.dds", "03 - Default": None}, stream)
+        text = stream.getvalue()
+        self.assertEqual(obj_lines(text, "newmtl"), [["Base_MaskA01"], ["03_-_Default"]])
+        self.assertEqual(obj_lines(text, "map_Kd"), [["Base_Mask_Diff.dds"]])
+
+
+class ModelExtractionTests(LanguageMixin, unittest.TestCase):
+    """Al extraer un `.2` sale también su `.obj` con su `.mtl`, y el `.2` se queda."""
+
+    def _package(self, name: str, variant: int, *, model: bytes | None = None) -> list[Entry]:
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        model = model if model is not None else make_model(
+            [make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, material="Base_MaskA01", bones=(("Bone_Head", 1),))]
+        )
+        source.write_bytes(
+            make_obp(
+                [
+                    (2, b"death_head", model),
+                    (5, b"Base_MaskA01", make_bod(sample_material())),
+                    (6, b"Base_Mask_Diff", make_dds()),
+                ],
+                variant=variant,
+            )
+        )
+        return list_obp_members(Entry(f"{name}.", 0, source.stat().st_size, source, "upak-segment"))
+
+    def _output(self, name: str) -> Path:
+        output = SCRATCH / name
+        shutil.rmtree(output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        return output
+
+    def test_writes_obj_and_mtl_next_to_the_model(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                members = self._package(f"modelo_{variant}", variant)
+                output = self._output(f"salida_modelo_{variant}")
+                log: list[str] = []
+                written = extract_entries(members, output, log=log.append)
+                folder = output / f"modelo_{variant}"
+                names = sorted(path.name for path in written)
+                self.assertEqual(
+                    names,
+                    ["Base_MaskA01.bmat", "Base_Mask_Diff.dds", "death_head.2", "death_head.mtl", "death_head.obj"],
+                )
+                self.assertTrue((folder / "death_head.2").is_file())
+                mtl = (folder / "death_head.mtl").read_text(encoding="utf-8")
+                self.assertEqual(obj_lines(mtl, "map_Kd"), [["Base_Mask_Diff.dds"]])
+                obj = (folder / "death_head.obj").read_text(encoding="utf-8")
+                self.assertIn("mtllib death_head.mtl", obj)
+                self.assertEqual(len(obj_lines(obj, "f")), 2)
+                self.assertTrue(any("death_head.obj" in line for line in log))
+
+    def test_finds_the_material_in_the_package_when_only_the_model_is_chosen(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                members = self._package(f"solo_modelo_{variant}", variant)
+                output = self._output(f"salida_solo_modelo_{variant}")
+                written = extract_entries([members[0]], output)
+                self.assertEqual(sorted(path.name for path in written), ["death_head.2", "death_head.mtl", "death_head.obj"])
+                mtl = (output / f"solo_modelo_{variant}" / "death_head.mtl").read_text(encoding="utf-8")
+                self.assertEqual(obj_lines(mtl, "map_Kd"), [["Base_Mask_Diff.dds"]])
+
+    def test_an_unreadable_model_is_kept_and_logged(self) -> None:
+        members = self._package("modelo_roto", 0, model=b"\x00" * 64)
+        output = self._output("salida_modelo_roto")
+        log: list[str] = []
+        written = extract_entries([members[0]], output, log=log.append)
+        self.assertEqual([path.name for path in written], ["death_head.2"])
+        self.assertTrue(any("OBJ" in line for line in log))
+
+    def test_the_space_reserve_counts_the_obj(self) -> None:
+        members = self._package("reserva_modelo", 0)
+        model = members[0]
+        self.assertEqual(estimate_output_bytes([model], auto_unpack=True), model.size * 4)
+        self.assertEqual(estimate_output_bytes(members[1:], auto_unpack=True), sum(item.size for item in members[1:]))
 
 
 if __name__ == "__main__":

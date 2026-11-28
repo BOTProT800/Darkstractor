@@ -13,12 +13,16 @@ from typing import Callable, Iterable
 
 from .errors import CancelledError, DarkstractorError, FormatError
 from .formats.bnk import parse_bank_media
+from .formats.bod import parse_bod
 from .formats.deathinitive_obp import (
     VARIANT_CHUNK_PER_MEMBER,
     DeathinitiveObp,
     parse_deathinitive_obp,
 )
 from .formats.manifest import parse_manifest
+from .formats.material import diffuse_texture
+from .formats.model import Model, parse_model
+from .formats.obj import write_mtl, write_obj
 from .formats.zlib_stream import (
     declared_size_before,
     extension_for_magic,
@@ -60,6 +64,15 @@ OBP_TYPE_INFO: dict[int, tuple[str, str]] = {
 
 #: Identificador de los tipos que no están en la tabla.
 UNKNOWN_TYPE = re.compile(r"type-(\d+)")
+
+MODEL_TYPE = 2
+MATERIAL_TYPE = 5
+TEXTURE_TYPE = 6
+
+#: Lo que se reserva por cada byte de un `.2` para el `.obj` que sale de él.
+#: Medido sobre los 7 622 modelos de media/, el texto ocupa de media 1,5 veces
+#: lo que el binario, y más en las mallas estáticas con muchos triángulos.
+OBJ_SIZE_FACTOR = 3
 
 
 #: Tope para cargar un recurso en memoria. La textura más grande del juego no
@@ -213,31 +226,55 @@ def read_member_bytes(
     archive = parse_deathinitive_obp(entry.source, base=base, size=segment_size)
     if not 0 <= index < len(archive.members):
         raise FormatError(t("error.member_missing", index=index))
-    member = archive.members[index]
+    return read_obp_members(entry.source, base, segment_size, archive, [index], cancel=cancel)[index]
 
-    data = bytearray()
-    with entry.source.open("rb") as file:
+
+def read_obp_members(
+    source: Path,
+    base: int,
+    segment_size: int,
+    archive: DeathinitiveObp,
+    indices: Iterable[int],
+    *,
+    cancel: Event | None = None,
+) -> dict[int, bytes]:
+    """Lee varios miembros de un paquete en memoria, por su posición en la tabla.
+
+    En la variante de payload único se descomprime una sola vez desde el
+    principio hasta el último miembro pedido, en lugar de una vez por
+    miembro: un material que se busca para un modelo suele ir detrás de él.
+    """
+    wanted = sorted(set(indices))
+    buffers = {index: bytearray() for index in wanted}
+    with source.open("rb") as file:
         if archive.variant == VARIANT_CHUNK_PER_MEMBER:
-            if member.chunk_offset is None:
-                raise FormatError(t("error.member_without_chunk", name=member.name))
             edges = [item.chunk_offset or 0 for item in archive.members] + [segment_size]
-            file.seek(base + member.chunk_offset + 4)
-            remaining = edges[index + 1] - member.chunk_offset - 4
-            decoder = zlib.decompressobj()
-            while remaining > 0 and not decoder.eof and len(data) < member.size:
-                if cancel and cancel.is_set():
-                    raise CancelledError(t("error.read_cancelled"))
-                packed = file.read(min(1024 * 1024, remaining))
-                if not packed:
-                    break
-                remaining -= len(packed)
-                data += decoder.decompress(packed)
-        else:
+            for index in wanted:
+                member = archive.members[index]
+                if member.chunk_offset is None:
+                    raise FormatError(t("error.member_without_chunk", name=member.name))
+                data = buffers[index]
+                file.seek(base + member.chunk_offset + 4)
+                remaining = edges[index + 1] - member.chunk_offset - 4
+                decoder = zlib.decompressobj()
+                while remaining > 0 and not decoder.eof and len(data) < member.size:
+                    if cancel and cancel.is_set():
+                        raise CancelledError(t("error.read_cancelled"))
+                    packed = file.read(min(1024 * 1024, remaining))
+                    if not packed:
+                        break
+                    remaining -= len(packed)
+                    data += decoder.decompress(packed)
+        elif wanted:
+            spans = [
+                (index, archive.members[index].offset, archive.members[index].offset + archive.members[index].size)
+                for index in wanted
+            ]
+            end = max(stop for _index, _start, stop in spans)
             file.seek(base + archive.stream_offset)
             remaining = archive.compressed_size
             decoder = zlib.decompressobj()
             position = 0
-            end = member.offset + member.size
             while remaining > 0 and not decoder.eof and position < end:
                 if cancel and cancel.is_set():
                     raise CancelledError(t("error.read_cancelled"))
@@ -250,15 +287,20 @@ def read_member_bytes(
                     continue
                 start = position
                 position += len(block)
-                low, high = max(start, member.offset), min(position, end)
-                if high > low:
-                    data += block[low - start : high - start]
+                for index, first, stop in spans:
+                    low, high = max(start, first), min(position, stop)
+                    if high > low:
+                        buffers[index] += block[low - start : high - start]
 
-    if len(data) != member.size:
-        raise FormatError(
-            t("error.member_size", name=member.name, got=len(data), expected=member.size)
-        )
-    return bytes(data)
+    result: dict[int, bytes] = {}
+    for index, data in buffers.items():
+        member = archive.members[index]
+        if len(data) != member.size:
+            raise FormatError(
+                t("error.member_size", name=member.name, got=len(data), expected=member.size)
+            )
+        result[index] = bytes(data)
+    return result
 
 
 def scan_game(game_root: Path) -> list[Archive]:
@@ -526,18 +568,41 @@ def _extract_obp_member_entries(
     if not destinations:
         return []
 
-    if archive.variant == VARIANT_CHUNK_PER_MEMBER:
-        return _extract_chunked_members(
-            archive,
-            first.source,
-            base,
-            segment_size,
-            destinations,
-            cancel=cancel,
-            progress=progress,
-            log=log,
-        )
+    extract = (
+        _extract_chunked_members
+        if archive.variant == VARIANT_CHUNK_PER_MEMBER
+        else _extract_single_stream_members
+    )
+    completed = extract(
+        archive,
+        first.source,
+        base,
+        segment_size,
+        destinations,
+        cancel=cancel,
+        progress=progress,
+        log=log,
+    )
+    written = set(completed)
+    extracted = {index: path for index, path in destinations.items() if path in written}
+    completed.extend(
+        _export_models(archive, first.source, base, segment_size, extracted, cancel=cancel, log=log)
+    )
+    return completed
 
+
+def _extract_single_stream_members(
+    archive: DeathinitiveObp,
+    source: Path,
+    base: int,
+    _segment_size: int,
+    destinations: dict[int, Path],
+    *,
+    cancel: Event | None,
+    progress: Progress | None,
+    log: Log,
+) -> list[Path]:
+    """Extrae la variante de payload único recorriendo el stream una vez."""
     current_index = 0
     unpacked_position = 0
     current_target = None
@@ -573,13 +638,13 @@ def _extract_obp_member_entries(
 
     try:
         decoder = zlib.decompressobj()
-        with first.source.open("rb") as source:
-            source.seek(base + archive.stream_offset)
+        with source.open("rb") as stream:
+            stream.seek(base + archive.stream_offset)
             remaining = archive.compressed_size
             while remaining and not decoder.eof:
                 if cancel and cancel.is_set():
                     raise CancelledError(t("error.extraction_cancelled"))
-                packed = source.read(min(1024 * 1024, remaining))
+                packed = stream.read(min(1024 * 1024, remaining))
                 if not packed:
                     break
                 remaining -= len(packed)
@@ -647,6 +712,159 @@ def _extract_obp_member_entries(
         if current_temp is not None:
             current_temp.unlink(missing_ok=True)
         raise
+
+
+def _member_key(name: str, extension: str) -> str:
+    """Nombre de un miembro para compararlo: sin extensión y sin mayúsculas."""
+    folded = PurePosixPath(name.replace("\\", "/")).name.casefold()
+    return folded.removesuffix(extension)
+
+
+def package_textures(archive: DeathinitiveObp) -> dict[str, str]:
+    """Las texturas del paquete por nombre, con el archivo que deja la extracción."""
+    found: dict[str, str] = {}
+    for member in archive.members:
+        if member.type_id != TEXTURE_TYPE:
+            continue
+        file_name = PurePosixPath(member.name.replace("\\", "/")).name
+        if not file_name.casefold().endswith(".dds"):
+            file_name += ".dds"
+        found.setdefault(_member_key(member.name, ".dds"), safe_relative_path(file_name).name)
+    return found
+
+
+def material_textures(
+    archive: DeathinitiveObp,
+    source: Path,
+    base: int,
+    segment_size: int,
+    materials: Iterable[str],
+    *,
+    on_disk: dict[int, Path] | None = None,
+    cancel: Event | None = None,
+) -> dict[str, str]:
+    """Textura de color de cada material que tenga su `.bmat` en el paquete.
+
+    Devuelve, por nombre de material en minúsculas, el nombre de la textura
+    tal como lo guarda el material. Los `.bmat` que ya estén en ``on_disk``
+    (los que se acaban de extraer) se leen de ahí; los demás, del paquete, y
+    todos en una sola pasada.
+    """
+    wanted = {name.casefold() for name in materials}
+    positions = {
+        _member_key(member.name, ".bmat"): index
+        for index, member in enumerate(archive.members)
+        if member.type_id == MATERIAL_TYPE
+    }
+    needed = {positions[name]: name for name in wanted if name in positions}
+    on_disk = on_disk or {}
+    contents: dict[int, bytes] = {}
+    for index in needed:
+        if index in on_disk:
+            try:
+                contents[index] = on_disk[index].read_bytes()
+            except OSError:
+                pass
+    missing = [index for index in needed if index not in contents]
+    if missing:
+        contents.update(read_obp_members(source, base, segment_size, archive, missing, cancel=cancel))
+    found: dict[str, str] = {}
+    for index, name in needed.items():
+        try:
+            texture = diffuse_texture(parse_bod(contents[index]))
+        except FormatError:
+            continue
+        if texture:
+            found[name] = texture
+    return found
+
+
+def _write_text(destination: Path, writer: Callable[[object], None]) -> None:
+    temporary = destination.with_name(destination.name + ".partial")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as target:
+            writer(target)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _export_models(
+    archive: DeathinitiveObp,
+    source: Path,
+    base: int,
+    segment_size: int,
+    extracted: dict[int, Path],
+    *,
+    cancel: Event | None,
+    log: Log,
+) -> list[Path]:
+    """Escribe un `.obj` y su `.mtl` junto a cada `.2` recién extraído.
+
+    El `.2` se conserva, igual que el `.bnk` junto a sus `.wem`. El `.mtl`
+    apunta por nombre al DDS de la textura de color: si esa textura está en
+    el mismo paquete, se extrae a la misma carpeta con ese nombre.
+    """
+    models: dict[int, tuple[Path, Model]] = {}
+    for index, path in extracted.items():
+        if archive.members[index].type_id != MODEL_TYPE:
+            continue
+        try:
+            models[index] = (path, parse_model(path.read_bytes()))
+        except FormatError as error:
+            log(t("log.model_unreadable", name=path.name, error=error))
+    if not models:
+        return []
+
+    names = [
+        material.name
+        for _path, model in models.values()
+        for submesh in model.submeshes
+        for material in submesh.materials
+    ]
+    try:
+        textures = material_textures(
+            archive, source, base, segment_size, names, on_disk=extracted, cancel=cancel
+        )
+    except FormatError as error:
+        log(t("log.materials_unreadable", error=error))
+        textures = {}
+    files = package_textures(archive)
+
+    produced: list[Path] = []
+    for path, model in models.values():
+        if cancel and cancel.is_set():
+            raise CancelledError(t("error.extraction_cancelled"))
+        mapping: dict[str, str | None] = {}
+        for submesh in model.submeshes:
+            for material in submesh.materials:
+                texture = textures.get(material.name.casefold())
+                if texture:
+                    texture = files.get(_member_key(texture, ".dds")) or (
+                        texture if texture.casefold().endswith(".dds") else texture + ".dds"
+                    )
+                mapping.setdefault(material.name, texture)
+        obj_path = path.with_suffix(".obj")
+        mtl_path = path.with_suffix(".mtl")
+        _write_text(mtl_path, lambda target: write_mtl(mapping, target))
+        _write_text(
+            obj_path,
+            lambda target: write_obj(model, target, label=path.stem, mtllib=mtl_path.name, cancel=cancel),
+        )
+        produced.extend((obj_path, mtl_path))
+        log(
+            t(
+                "log.model_exported",
+                name=obj_path.name,
+                submeshes=len(model.submeshes),
+                vertices=model.vertex_count,
+                triangles=model.triangle_count,
+            )
+        )
+    return produced
 
 
 def _extract_upak_segment(
@@ -863,6 +1081,8 @@ def estimate_output_bytes(entries: Iterable[Entry], *, auto_unpack: bool) -> int
         # zlib puede expandirse mucho; una reserva conservadora evita llenar el
         # disco a mitad de la extracción.
         total *= 3
+    # Cada `.2` sale además como `.obj`, que es texto y ocupa más.
+    total += OBJ_SIZE_FACTOR * sum(entry.size for entry in entries if entry.kind == "obp-model")
     return total
 
 

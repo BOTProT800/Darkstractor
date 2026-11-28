@@ -58,8 +58,8 @@ License conflicts with no external license in the current state of the tree.
 - **Source:** no URL cited in the repository.
 - **License:** **Unknown — needs verification.**
 - **Verified in:** nothing verifiable in the repo. It is named in the README (lines 18 and 28)
-  and its behaviour is cited as a reference in the comment at
-  [darkstractor/service.py:495](darkstractor/service.py:495).
+  and its behaviour is cited as a reference in the comment inside `recover_all_zlib`, in
+  [darkstractor/service.py](darkstractor/service.py).
 - **Redistribution:** **No.** It is not invoked as a process either.
 - **Added:** 2026-08-22 (mentioned in the first commit)
 - **Use:** consulted as a behavioural reference.
@@ -278,6 +278,33 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   the `IHDR`, `IDAT` and `IEND` chunks with their CRC-32, the colour types for greyscale, RGB and
   RGBA, and the per-row filter byte. It is what lets the preview reach the interface without
   writing any image to disk or depending on an external library.
+
+### Wavefront OBJ and MTL file formats
+
+- **Author(s):** Wavefront Technologies, later Alias|Wavefront (the formats). The OBJ text is
+  the `.obj` appendix of the manual of Wavefront's Advanced Visualizer and names no individual
+  author; the MTL text is an excerpt of "FILE FORMATS, Version 4.2, October 1995", whose
+  documentation it credits to Diane Ramey, Linda Rose and Lisa Tyerman, as stated on the page.
+  Both are mirrored by Paul Bourke.
+- **Source:** https://paulbourke.net/dataformats/obj/ and https://paulbourke.net/dataformats/mtl/
+  (both reachable and on topic, checked 2026-11-27).
+- **License:** **Unknown — needs verification** for the OBJ text, which shows no copyright or
+  license statement. The MTL text carries "Copyright 1995 Alias|Wavefront, Inc. All rights
+  reserved." and no open license. Nothing of either text was copied: only the file formats are
+  followed, so neither imposes conditions on our code.
+- **Verified in:** nothing verifiable in the repo — only the specifications were read.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/formats/obj.py](darkstractor/formats/obj.py), called from
+  `_export_models` in [darkstractor/service.py](darkstractor/service.py).
+- **Use:** consulted as a reference; the writer is our own implementation.
+- **Modified?:** Not applicable.
+- **What it gave us:** the `v`, `vt`, `vn`, `f v/vt/vn`, `o`, `g`, `usemtl` and `mtllib`
+  statements, indices that start at 1, and the rule that a face whose vertices run
+  counter-clockwise faces the viewer, which is why the game's clockwise triangles are reversed
+  on export; and, for the `.mtl`, `newmtl`, `Ka`, `Kd`, `Ks`, `d`, `illum` and `map_Kd`, with
+  `illum 1` as plain diffuse shading. How the game's own axes, winding and V coordinate map onto
+  OBJ was measured on the installed game, not taken from these pages.
 
 ## History
 

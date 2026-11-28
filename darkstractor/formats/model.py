@@ -52,8 +52,10 @@ estática, 60 bytes por vértice más 16 si hay flujo extra
     V × 48: normal, tangente, signo, uv0, uv1 y color
     cuenta × 16: el flujo extra, que aquí se salta
 
-La uv0 es la de la textura de color y su V va guardada negativa: la fila de
-arriba de la imagen es la V 0 y la de abajo, la -1. El eje vertical es Z. Las
+La uv0 es la de la textura de color. Su V suele ir entre -1 y 0 y se lee con
+repetición, como en Direct3D: la fila de la imagen es la parte fraccionaria de
+V contada desde arriba, así que la V de D3D es V + 1. Se comprobó dibujando las
+UV sobre sus texturas. El eje vertical es Z, en un sistema dextrógiro. Las
 mallas con huesos están en espacio de modelo, en la pose de bind; las
 estáticas, en el espacio de su nodo, que coloca el ``.o3d``.
 

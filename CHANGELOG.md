@@ -54,6 +54,17 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
   other variants and are rejected with a clear message. `darkstractor/formats/bod.py` turns the
   BOD trees of `.o3d` and `.bmat` files into dictionaries: all 11,980 `.o3d` and 20,064 `.bmat`
   in the game are read to the last byte.
+- Extracting a `.2` model now also writes `<name>.obj` and `<name>.mtl` next to it, from the GUI
+  and from `extract` alike; the `.2` is kept, as the `.bnk` is kept next to its `.wem`. Each
+  submesh becomes its own object and group with its materials, with positions, normals and UVs.
+  The vertical axis goes from Z to Y, the triangles are turned counter-clockwise as OBJ expects,
+  and V is flipped, so the model imports upright, unmirrored and with its textures in place. The
+  `.mtl` points by name to the colour texture of each material, which it finds by reading the
+  material's `.bmat` in the same package — from the package itself when only the model was
+  selected, in a single pass. A model that cannot be read is still extracted, and the log says
+  why it got no `.obj`. The free-space reserve counts the `.obj`, which takes on average one and a
+  half times the size of its `.2`. All 7,622 models under `media/` convert without errors; the
+  largest, 29 MB, in about a second.
 
 ### Changed
 
