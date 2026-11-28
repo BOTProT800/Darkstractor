@@ -17,6 +17,7 @@ from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_langu
 from .models import Archive, Entry
 from .preview import FULL_DETAIL_MAX_SIDE, PREVIEW_MAX_SIDE, ImageWindow
 from .scene import Scene, load_scene
+from .textures import TextureSet, load_textures
 from .settings import COLLISION_POLICIES, load_settings, resolve_collision, save_settings
 from .service import (
     ensure_free_space,
@@ -574,36 +575,54 @@ class DarkstractorApp(tk.Tk):
             self._load_preview(entry)
 
     def _load_model(self, entry: Entry) -> None:
-        """Lee y analiza el modelo en un hilo aparte; OpenGL, en el de la interfaz."""
+        """Lee y analiza el modelo en un hilo aparte; OpenGL, en el de la interfaz.
+
+        El contexto se crea antes de leer: si no hay OpenGL no merece la pena
+        leer nada, y lo que admite (S3TC, tamaño máximo) decide cómo se
+        preparan las texturas.
+        """
         if self.model_thread and self.model_thread.is_alive():
             return
+        if self.model_window is None or not self.model_window.winfo_exists():
+            self.model_window = ModelWindow(self)
+        try:
+            options = self.model_window.texture_options()
+        except GLUnavailable as error:
+            self._gl_unavailable(error)
+            return
+        archives = list(self.archives)
         self.preview_button.configure(state="disabled")
         self._set_status("status.reading", name=entry.name)
 
         def run() -> None:
             try:
                 scene = load_scene(entry)
+                textures = load_textures(scene, entry, archives, options)
             except Exception as exc:
                 self.messages.put(("model-error", exc))
             else:
-                self.messages.put(("model", (entry, scene)))
+                self.messages.put(("model", (entry, scene, textures)))
 
         self.model_thread = threading.Thread(target=run, daemon=True)
         self.model_thread.start()
 
-    def _show_model(self, entry: Entry, scene: Scene) -> None:
+    def _gl_unavailable(self, error: GLUnavailable) -> None:
+        # Sin contexto la ventana no sirve, y su HWND puede tener ya un formato
+        # de píxel que no se puede cambiar: se descarta entera.
+        if self.model_window is not None:
+            self.model_window.destroy()
+            self.model_window = None
+        self._append_log(t("log.preview_error", error=error))
+        self._set_status("status.gl_unavailable")
+        messagebox.showwarning(t("viewer.title"), t("dialog.gl_unavailable", error=error))
+
+    def _show_model(self, entry: Entry, scene: Scene, textures: TextureSet) -> None:
         if self.model_window is None or not self.model_window.winfo_exists():
             self.model_window = ModelWindow(self)
         try:
-            self.model_window.show(scene)
+            self.model_window.show(scene, textures)
         except GLUnavailable as error:
-            # Sin contexto la ventana no sirve, y su HWND ya tiene un formato
-            # de píxel que no se puede cambiar: se descarta entera.
-            self.model_window.destroy()
-            self.model_window = None
-            self._append_log(t("log.preview_error", error=error))
-            self._set_status("status.gl_unavailable")
-            messagebox.showwarning(t("viewer.title"), t("dialog.gl_unavailable", error=error))
+            self._gl_unavailable(error)
             return
         self._set_status(
             "status.model",
@@ -761,9 +780,9 @@ class DarkstractorApp(tk.Tk):
                         height=image.header.height,
                     )
                 elif kind == "model":
-                    entry, scene = payload
+                    entry, scene, textures = payload
                     self.preview_button.configure(state="normal")
-                    self._show_model(entry, scene)
+                    self._show_model(entry, scene, textures)
                 elif kind == "model-error":
                     self.preview_button.configure(state="normal")
                     self._append_log(t("log.preview_error", error=payload))

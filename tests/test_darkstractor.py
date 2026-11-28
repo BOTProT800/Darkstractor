@@ -37,6 +37,13 @@ from darkstractor.formats.object3d import column_major, node_transforms, transfo
 from darkstractor import gl
 from darkstractor.gl import GLUnavailable
 from darkstractor.scene import load_scene, scene_from_model
+from darkstractor.textures import (
+    TextureOptions,
+    TextureSet,
+    load_textures,
+    prepare_texture,
+    uses_cutout,
+)
 from darkstractor.formats.manifest import parse_manifest
 from darkstractor.formats.zlib_stream import (
     _HEADER_PATTERN,
@@ -45,7 +52,7 @@ from darkstractor.formats.zlib_stream import (
     extract_stream,
     find_next_stream,
 )
-from darkstractor.models import Entry
+from darkstractor.models import Archive, Entry
 from darkstractor.settings import load_settings, resolve_collision, save_settings
 from darkstractor.service import (
     destination_for,
@@ -1799,6 +1806,114 @@ class ViewerTests(LanguageMixin, unittest.TestCase):
         self.window.apply_language()
         self.assertEqual(self.window.frame_button.cget("text"), "Encuadrar")
         self.assertEqual(self.window.mode_button.cget("text"), "Alambre")
+        self.assertEqual(self.window.texture_button.cget("text"), "Ocultar texturas")
+
+    def _red_share(self, pixels: bytes) -> float:
+        lit = [(pixels[i], pixels[i + 1], pixels[i + 2]) for i in range(0, len(pixels), 3) if pixels[i] > 40]
+        red = [pixel for pixel in lit if pixel[0] > 2 * pixel[1] + 10 and pixel[0] > 2 * pixel[2] + 10]
+        return len(red) / max(len(lit), 1)
+
+    def test_draws_the_colour_texture_both_compressed_and_decoded(self) -> None:
+        model = parse_model(
+            make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Stone")])
+        )
+        texture = make_dds_file(solid_bc1(RED565, 1))
+        supported = self.window.texture_options()
+        for compressed in sorted({False, supported.compressed}):
+            with self.subTest(compressed=compressed):
+                options = TextureOptions(compressed, supported.max_side)
+                image = prepare_texture("red", texture, options, cutout=False)
+                self.assertEqual(bool(image.compressed_format), compressed)
+                self.window.show(scene_from_model("square.2", model), TextureSet({"stone": image}, 1))
+                self.assertIn("1 of 1 materials with texture", self.window.info_var.get())
+                self.assertGreater(self._red_share(self._pixels()), 0.9)
+                self.window.toggle_textures()
+                self.assertLess(self._red_share(self._pixels()), 0.1)
+                self.window.toggle_textures()
+
+
+class TextureTests(unittest.TestCase):
+    def test_compressed_textures_go_as_they_are(self) -> None:
+        # Dos niveles: 8x8 en verde y 4x4 en rojo.
+        texture = make_dds_file(solid_bc1(0x07E0, 4) + solid_bc1(RED565, 1), width=8, height=8, mipmaps=2)
+        image = prepare_texture("green", texture, TextureOptions(True, 2048), cutout=False)
+        self.assertEqual(image.compressed_format, gl.GL_COMPRESSED_RGB_S3TC_DXT1_EXT)
+        self.assertEqual((image.width, image.height), (8, 8))
+        self.assertEqual(image.data, solid_bc1(0x07E0, 4))
+        smaller = prepare_texture("green", texture, TextureOptions(True, 4), cutout=False)
+        self.assertEqual((smaller.width, smaller.height, smaller.data), (4, 4, solid_bc1(RED565, 1)))
+
+    def test_without_s3tc_the_texture_is_decoded(self) -> None:
+        image = prepare_texture("red", make_dds_file(solid_bc1(RED565, 1)), TextureOptions(False, 2048), cutout=True)
+        self.assertEqual(image.compressed_format, 0)
+        self.assertEqual(image.data[:3], b"\xff\x00\x00")
+        self.assertEqual(len(image.data), 4 * 4 * 3)
+        self.assertFalse(image.cutout)
+
+    def test_alpha_cuts_only_where_the_material_says_so(self) -> None:
+        block = bc3_block(255, 0, [1] * 8 + [0] * 8, RED565, RED565, [0] * 16)
+        texture = make_dds_file(block, fourcc=b"DXT5")
+        for compressed in (True, False):
+            with self.subTest(compressed=compressed):
+                options = TextureOptions(compressed, 2048)
+                self.assertTrue(prepare_texture("hair", texture, options, cutout=True).cutout)
+                self.assertFalse(prepare_texture("wall", texture, options, cutout=False).cutout)
+        self.assertTrue(uses_cutout({"ShaderName": "d2_character_2sided"}))
+        self.assertTrue(uses_cutout({"ShaderName": "diffspec_norm_1bit"}))
+        self.assertFalse(uses_cutout({"ShaderName": "diffspec_norm_normdetail"}))
+        self.assertFalse(uses_cutout({}))
+
+
+class TextureLookupTests(LanguageMixin, unittest.TestCase):
+    """Material → .bmat → DiffuseMap1 → DDS, en el paquete o en toda la instalación."""
+
+    def _package(self, name: str, members: list[tuple[int, bytes, bytes]], variant: int = 0) -> tuple[Entry, list[Entry]]:
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp(members, variant=variant))
+        segment = Entry(f"{name}.", 0, source.stat().st_size, source, "upak-segment")
+        return segment, list_obp_members(segment)
+
+    def _model(self) -> bytes:
+        return make_model(
+            [make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, material="Base_MaskA01", bones=(("Bone_Head", 1),))]
+        )
+
+    def test_finds_material_and_texture_in_the_same_package(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                segment, members = self._package(
+                    f"texturas_{variant}",
+                    [
+                        (2, b"death_head", self._model()),
+                        (5, b"Base_MaskA01", make_bod(sample_material())),
+                        (6, b"Base_Mask_Diff", make_dds_file(solid_bc1(RED565, 1))),
+                    ],
+                    variant,
+                )
+                scene = load_scene(members[0])
+                found = load_textures(scene, members[0], [], TextureOptions(True, 2048))
+                self.assertEqual(found.materials, 1)
+                self.assertEqual(sorted(found.by_material), ["base_maska01"])
+                self.assertEqual(found.by_material["base_maska01"].name, "base_mask_diff")
+                # d2_character recorta por alfa, pero esta DXT1 no tiene.
+                self.assertFalse(found.by_material["base_maska01"].cutout)
+
+    def test_looks_in_the_rest_of_the_installation(self) -> None:
+        model_segment, members = self._package("texturas_modelo", [(2, b"death_head", self._model())])
+        shared_segment, _shared = self._package(
+            "texturas_comunes",
+            [
+                (5, b"Base_MaskA01", make_bod(sample_material())),
+                (6, b"Base_Mask_Diff", make_dds_file(solid_bc1(RED565, 1))),
+            ],
+        )
+        archives = [Archive("test.upak", shared_segment.source, "upak", [model_segment, shared_segment])]
+        scene = load_scene(members[0])
+        self.assertEqual(load_textures(scene, members[0], [], TextureOptions(True, 2048)).found, 0)
+        found = load_textures(scene, members[0], archives, TextureOptions(False, 2048))
+        self.assertEqual(found.found, 1)
+        self.assertEqual(found.by_material["base_maska01"].data[:3], b"\xff\x00\x00")
 
 
 if __name__ == "__main__":

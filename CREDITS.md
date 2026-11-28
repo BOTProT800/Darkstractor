@@ -250,7 +250,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Added:** 2026-08-22. Retired on 2026-08-27 with the texture-replacement pipeline, and
   reinstated on 2026-11-09 for the preview window, which needs to decode the pixels and not just
   validate the header.
-- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py). The previous,
+- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), and since
+  2026-11-27 also [darkstractor/textures.py](darkstractor/textures.py), which reuses its header
+  reader and mipmap selection to hand DXT levels to OpenGL as they are stored. The previous,
   header-only version is `git show b132e3e:darkstractor/formats/dds.py`.
 - **Use:** original implementation based on a publicly documented format.
 - **Modified?:** Not applicable — nothing external was taken to modify.
@@ -345,7 +347,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Verified in:** nothing verifiable in the repo — the files were read online.
 - **Redistribution:** **No — only consulted.**
 - **Added:** 2026-11-27
-- **Where it is used:** the constants at the top of [darkstractor/gl.py](darkstractor/gl.py).
+- **Where it is used:** the constants at the top of [darkstractor/gl.py](darkstractor/gl.py), and
+  the S3TC upload in [darkstractor/textures.py](darkstractor/textures.py) and
+  [darkstractor/viewer3d.py](darkstractor/viewer3d.py).
 - **Use:** consulted as a reference.
 - **Modified?:** Not applicable.
 - **What it gave us:** a cross-check of the numeric values of the OpenGL constants the viewer

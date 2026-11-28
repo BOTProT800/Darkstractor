@@ -16,10 +16,17 @@ El juego tiene Z arriba y sus triángulos en sentido horario visto desde
 fuera, de ahí el giro de -90° sobre X y ``glFrontFace(GL_CW)``. La luz va
 pegada a la cámara y es de doble cara: las mechas de pelo y las capas son
 planos sin espesor y se ven por los dos lados.
+
+Cada tramo lleva la textura de color de su material, que llega preparada
+desde `textures.py`: un nivel S3TC que se sube con ``glCompressedTexImage2D``
+o píxeles para ``glTexImage2D``. La V de las UV se pasa tal cual: el DDS entra
+con su primera fila en t = 0, que es justo como la lee el juego. Una vez en
+OpenGL, los bytes de la textura se sueltan.
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 import tkinter as tk
 from tkinter import ttk
@@ -27,6 +34,7 @@ from tkinter import ttk
 from . import gl
 from .i18n import t
 from .scene import Scene
+from .textures import COMPRESSED_MAX_SIDE, CUTOUT_THRESHOLD, TextureImage, TextureOptions, TextureSet
 
 BACKGROUND = "#0f1216"
 _CLEAR = (0x0F / 255, 0x12 / 255, 0x16 / 255)
@@ -60,6 +68,11 @@ class ModelWindow(tk.Toplevel):
         self.list_base = 0
         self.list_count = 0
         self.wireframe = False
+        self.textures: TextureSet | None = None
+        #: Textura de OpenGL de cada material, y si recorta por alfa.
+        self.material_textures: dict[str, tuple[int, bool]] = {}
+        self.texture_ids: list[int] = []
+        self.show_textures = True
         self.yaw = DEFAULT_YAW
         self.pitch = DEFAULT_PITCH
         self.distance = 10.0
@@ -67,7 +80,7 @@ class ModelWindow(tk.Toplevel):
         self.center = (0.0, 0.0, 0.0)
         self.pan = (0.0, 0.0)
         self._drag: tuple[int, int] | None = None
-        self._redraw_pending = False
+        self._redraw_pending: str | None = None
         self.info_var = tk.StringVar(self)
         self.renderer_var = tk.StringVar(self)
 
@@ -77,6 +90,8 @@ class ModelWindow(tk.Toplevel):
         self.frame_button.pack(side="left")
         self.mode_button = ttk.Button(bar, command=self.toggle_wireframe)
         self.mode_button.pack(side="left", padx=(8, 0))
+        self.texture_button = ttk.Button(bar, command=self.toggle_textures)
+        self.texture_button.pack(side="left", padx=(8, 0))
         self.hint_label = ttk.Label(bar, background="#1a1e24", foreground="#9299a6")
         self.hint_label.pack(side="right")
 
@@ -121,6 +136,9 @@ class ModelWindow(tk.Toplevel):
         self.bind("<MouseWheel>", self._zoom)
         self.bind("<Escape>", lambda _event: self.withdraw())
         self.protocol("WM_DELETE_WINDOW", self.withdraw)
+        # Nace oculta: el contexto se crea antes de leer el modelo, para saber
+        # qué texturas admite, y la ventana sale cuando hay algo que enseñar.
+        self.withdraw()
         self.apply_language()
 
     # Textos.
@@ -130,6 +148,9 @@ class ModelWindow(tk.Toplevel):
         self._update_title()
         self.frame_button.configure(text=t("viewer.frame"))
         self.mode_button.configure(text=t("viewer.solid" if self.wireframe else "viewer.wireframe"))
+        self.texture_button.configure(
+            text=t("viewer.hide_textures" if self.show_textures else "viewer.show_textures")
+        )
         self.hint_label.configure(text=t("viewer.hint"))
         self.parts_label.configure(text=t("viewer.parts"))
         self.parts.heading("#0", text=t("viewer.col_part"))
@@ -159,6 +180,10 @@ class ModelWindow(tk.Toplevel):
                 triangles=triangles,
                 total_vertices=self.scene.vertex_count,
                 total_triangles=self.scene.triangle_count,
+            )
+        if self.textures is not None:
+            text += "  •  " + t(
+                "viewer.textures", found=len(self.material_textures), total=self.textures.materials
             )
         if self.scene.missing:
             text += "  •  " + t("viewer.missing", count=len(self.scene.missing))
@@ -190,8 +215,22 @@ class ModelWindow(tk.Toplevel):
         g.glLightModeli(gl.GL_LIGHT_MODEL_TWO_SIDE, 1)
         g.glColorMaterial(gl.GL_FRONT_AND_BACK, gl.GL_AMBIENT_AND_DIFFUSE)
         g.glEnable(gl.GL_COLOR_MATERIAL)
+        g.glTexEnvi(gl.GL_TEXTURE_ENV, gl.GL_TEXTURE_ENV_MODE, gl.GL_MODULATE)
+        g.glAlphaFunc(gl.GL_GREATER, CUTOUT_THRESHOLD)
+        self._compressed_upload = None
+        if "GL_EXT_texture_compression_s3tc" in self.context.extensions:
+            self._compressed_upload = self.context.compressed_tex_image_2d()
 
-    def show(self, scene: Scene) -> None:
+    def texture_options(self) -> TextureOptions:
+        """Lo que admite este contexto; crea el contexto si aún no existe."""
+        context = self.ensure_context()
+        context.make_current()
+        largest = ctypes.c_int(0)
+        context.gl.glGetIntegerv(gl.GL_MAX_TEXTURE_SIZE, ctypes.byref(largest))
+        side = min(COMPRESSED_MAX_SIDE, largest.value) if largest.value > 0 else 256
+        return TextureOptions(self._compressed_upload is not None, side)
+
+    def show(self, scene: Scene, textures: TextureSet | None = None) -> None:
         """Carga una escena, la encuadra y deja la ventana al frente.
 
         Puede lanzar `gl.GLUnavailable` si es la primera vez y no hay OpenGL.
@@ -204,6 +243,7 @@ class ModelWindow(tk.Toplevel):
         self.scene = scene
         self.visible = [True] * len(scene.parts)
         self._compile()
+        self._upload_textures(textures)
         self.parts.delete(*self.parts.get_children())
         for index, part in enumerate(scene.parts):
             self.parts.insert(
@@ -215,17 +255,77 @@ class ModelWindow(tk.Toplevel):
         self.frame()
 
     def _forget_scene(self) -> None:
-        if self.context is not None and self.list_count:
+        if self.context is not None and (self.list_count or self.texture_ids):
             self.context.make_current()
-            self.context.gl.glDeleteLists(self.list_base, self.list_count)
+            if self.list_count:
+                self.context.gl.glDeleteLists(self.list_base, self.list_count)
+            if self.texture_ids:
+                names = (ctypes.c_uint * len(self.texture_ids))(*self.texture_ids)
+                self.context.gl.glDeleteTextures(len(self.texture_ids), names)
         self.list_base = self.list_count = 0
         self.lists = []
+        self.texture_ids = []
+        self.material_textures = {}
+        self.textures = None
         self.scene = None
 
-    def _ranges(self, part) -> list[tuple[int, int]]:
+    def _upload_textures(self, textures: TextureSet | None) -> None:
+        """Sube cada textura una vez y suelta sus bytes: ya los tiene OpenGL."""
+        self.textures = textures
+        if textures is None:
+            return
+        uploaded: dict[int, int] = {}
+        for material, image in textures.by_material.items():
+            name = uploaded.get(id(image))
+            if name is None:
+                name = self._upload(image)
+                uploaded[id(image)] = name
+            if name:
+                self.material_textures[material] = (name, image.cutout)
+        for image in textures.by_material.values():
+            image.data = b""
+
+    def _upload(self, image: TextureImage) -> int:
+        g = self.context.gl
+        names = (ctypes.c_uint * 1)()
+        g.glGenTextures(1, names)
+        name = names[0]
+        if not name:
+            return 0
+        g.glBindTexture(gl.GL_TEXTURE_2D, name)
+        g.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
+        g.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+        g.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+        g.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
+        g.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1)
+        while g.glGetError() != gl.GL_NO_ERROR:
+            pass
+        if image.compressed_format:
+            if self._compressed_upload is None:
+                return self._discard(name)
+            self._compressed_upload(
+                gl.GL_TEXTURE_2D, 0, image.compressed_format, image.width, image.height, 0,
+                len(image.data), gl.address(image.data),
+            )
+        else:
+            layout = gl.GL_RGBA if image.has_alpha else gl.GL_RGB
+            g.glTexImage2D(
+                gl.GL_TEXTURE_2D, 0, layout, image.width, image.height, 0, layout,
+                gl.GL_UNSIGNED_BYTE, gl.address(image.data),
+            )
+        if g.glGetError() != gl.GL_NO_ERROR:
+            return self._discard(name)
+        self.texture_ids.append(name)
+        return name
+
+    def _discard(self, name: int) -> int:
+        self.context.gl.glDeleteTextures(1, (ctypes.c_uint * 1)(name))
+        return 0
+
+    def _ranges(self, part) -> list[tuple[str, int, int]]:
         submesh = part.submesh
-        ranges = [(item.first_index, item.index_count) for item in submesh.materials]
-        return ranges or [(0, len(submesh.indices) // 2)]
+        ranges = [(item.name.casefold(), item.first_index, item.index_count) for item in submesh.materials]
+        return ranges or [("", 0, len(submesh.indices) // 2)]
 
     def _bind_arrays(self, part) -> None:
         g = self.context.gl
@@ -253,7 +353,7 @@ class ModelWindow(tk.Toplevel):
         for part in self.scene.parts:
             self._bind_arrays(part)
             ids = []
-            for first, count in self._ranges(part):
+            for _material, first, count in self._ranges(part):
                 g.glNewList(cursor, gl.GL_COMPILE)
                 if part.submesh.vertex_count and count:
                     self._draw_range(part, first, count)
@@ -292,6 +392,13 @@ class ModelWindow(tk.Toplevel):
     def toggle_wireframe(self) -> None:
         self.wireframe = not self.wireframe
         self.mode_button.configure(text=t("viewer.solid" if self.wireframe else "viewer.wireframe"))
+        self.redraw()
+
+    def toggle_textures(self) -> None:
+        self.show_textures = not self.show_textures
+        self.texture_button.configure(
+            text=t("viewer.hide_textures" if self.show_textures else "viewer.show_textures")
+        )
         self.redraw()
 
     def set_visible(self, index: int, visible: bool) -> None:
@@ -350,12 +457,11 @@ class ModelWindow(tk.Toplevel):
 
     def redraw(self) -> None:
         """Pide un repintado; varios seguidos se juntan en uno."""
-        if not self._redraw_pending and self.context is not None:
-            self._redraw_pending = True
-            self.after_idle(self._draw)
+        if self._redraw_pending is None and self.context is not None:
+            self._redraw_pending = self.after_idle(self._draw)
 
     def _draw(self) -> None:
-        self._redraw_pending = False
+        self._redraw_pending = None
         context = self.context
         if context is None or not self.winfo_exists() or not context.make_current():
             return
@@ -385,14 +491,31 @@ class ModelWindow(tk.Toplevel):
         if self.wireframe:
             g.glDisable(gl.GL_LIGHTING)
             g.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
-            g.glColor3f(*WIRE_COLOUR)
         else:
             g.glEnable(gl.GL_LIGHTING)
             g.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
-            g.glColor3f(*SOLID_COLOUR)
         if self.scene is not None:
             self._draw_parts()
+        g.glDisable(gl.GL_TEXTURE_2D)
+        g.glDisable(gl.GL_ALPHA_TEST)
         context.swap()
+
+    def _use_material(self, material: str) -> None:
+        """Textura y recorte del tramo; sin textura, el gris de siempre."""
+        g = self.context.gl
+        texture = None
+        if self.show_textures and not self.wireframe:
+            texture = self.material_textures.get(material)
+        if texture is None:
+            g.glDisable(gl.GL_TEXTURE_2D)
+            g.glDisable(gl.GL_ALPHA_TEST)
+            g.glColor3f(*(WIRE_COLOUR if self.wireframe else SOLID_COLOUR))
+            return
+        name, cutout = texture
+        g.glEnable(gl.GL_TEXTURE_2D)
+        g.glBindTexture(gl.GL_TEXTURE_2D, name)
+        (g.glEnable if cutout else g.glDisable)(gl.GL_ALPHA_TEST)
+        g.glColor3f(1.0, 1.0, 1.0)
 
     def _draw_parts(self) -> None:
         g = self.context.gl
@@ -407,16 +530,21 @@ class ModelWindow(tk.Toplevel):
                 g.glMultMatrixf(gl.floats(*part.transform))
             if direct:
                 self._bind_arrays(part)
-                for first, count in self._ranges(part):
+                for material, first, count in self._ranges(part):
+                    self._use_material(material)
                     self._draw_range(part, first, count)
             else:
-                for list_id in self.lists[index]:
+                for (material, _first, _count), list_id in zip(self._ranges(part), self.lists[index]):
+                    self._use_material(material)
                     g.glCallList(list_id)
             g.glPopMatrix()
         if direct:
             self._enable_arrays(False)
 
     def destroy(self) -> None:
+        if self._redraw_pending is not None:
+            self.after_cancel(self._redraw_pending)
+            self._redraw_pending = None
         self._forget_scene()
         if self.context is not None:
             self.context.release()

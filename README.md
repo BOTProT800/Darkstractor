@@ -33,7 +33,8 @@ out into the output folder you pick, and the game files are left exactly as they
   texture of each material, so it opens in Blender or any other 3D tool.
 - Shows `.2` models and `.o3d` objects in a 3D viewer inside the interface, drawn with OpenGL
   through `ctypes`: rotate, pan and zoom with the mouse, solid or wireframe, and every part can
-  be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node.
+  be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node,
+  and every material wears its colour texture, found through its `.bmat`.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
 - Interface, command line and messages in English or Spanish, switchable while it runs.
 - Requires no QuickBMS, no offzip and no external Python packages.
@@ -67,7 +68,8 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
    look at it before deciding. A texture opens on a reduced version; **Full detail** decodes it
    at up to 2048 px. A model or an object opens in the 3D viewer: the left button rotates it,
    the right button pans, the wheel zooms, **Frame** brings it back into view, **Wireframe**
-   shows its triangles, and each part on the right can be ticked off to hide it.
+   shows its triangles, **Hide textures** leaves it in plain grey, and each part on the right
+   can be ticked off to hide it.
 6. Choose the output folder and press **Extract selection**.
 
 The **Split internal resources** option extracts each member under its own name. Turning it off
@@ -135,6 +137,12 @@ python -m darkstractor --lang es --help
   can be created at all, the viewer says so and suggests extracting the model to get its OBJ.
   It shows the rest pose, without animations, and an `.o3d` only draws the meshes that live in
   its own package: the rest are counted under the view.
+- The viewer only uses the colour texture: no normal, specular or emissive maps, no blending
+  and no shader effects, so ghosts, fire and other effects look solid. Alpha only cuts holes
+  in the character shaders, where it is a mask (hair, capes, cloth). When the graphics driver
+  has no S3TC, the textures are decoded in Python at up to 512 px, as in the preview. The first
+  model whose material or texture lives in another package builds a name index of the whole
+  installation, which takes a second or two.
 - Models come out as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so bones,
   weights and animations are not carried over, and there is no FBX or GLB export. Static meshes
   are written in the space of the node they hang from, as the `.2` stores them: a model made of

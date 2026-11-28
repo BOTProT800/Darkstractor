@@ -79,6 +79,18 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
   X, then Y, then Z — was worked out by matching 2,518 bones against the bind matrices in the
   `.2` files. If no OpenGL context can be created, a message says so and suggests extracting
   the model to get its `.obj`. Texts in English and Spanish.
+- The 3D viewer shows the colour texture of every material, following the game's own chain:
+  the material of each part leads to its `.bmat`, the `.bmat` names a texture in `DiffuseMap1`,
+  and the texture is a DDS member. Both are looked up first in the model's own package and then
+  in a name index of every `.bmat` and `.dds` in the installation, built the first time it is
+  needed in about a second and a half. DXT1, DXT3 and DXT5 textures go to the card compressed,
+  as stored, through `glCompressedTexImage2D` when the driver supports S3TC, up to 2048 px; the
+  rest, or every texture without S3TC, are decoded with the preview's decoder at up to 512 px.
+  All of it is prepared on the worker thread. Alpha cuts holes only in the character shaders
+  (`d2_character…`) and the `…_1bit…` ones, where the game's alpha is a 0/255 mask; in the
+  scenery shaders it holds the specular level and is ignored. **Hide textures** switches back
+  to plain grey, and the footer counts how many materials found their texture. On a sample of
+  133 real models and objects, 263 of 275 materials did.
 
 ### Changed
 
