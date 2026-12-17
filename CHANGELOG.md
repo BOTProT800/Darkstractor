@@ -70,6 +70,9 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
 - `scripts.obsp` and the world `.bin` files are no longer grouped under an invented `otros`
   container with a `misc/` prefix: each one is listed as its own container with its real name,
   and it is extracted to the root of the output folder, as it sits in the game's `media\`.
+- When the command line's output goes to a file or a pipe, it is now written in UTF-8 instead of
+  the system code page (cp1252), which cannot hold scripts such as Chinese. Output to a console
+  is unchanged.
 
 ### Fixed
 

@@ -10,15 +10,20 @@ import re
 import string
 import struct
 import shutil
+import sys
+import tkinter as tk
 import unittest
 import zlib
 from pathlib import Path
+from tkinter import font as tkfont
 from unittest import mock
 
 from darkstractor import cli
 from darkstractor.errors import DarkstractorError, FormatError
+from darkstractor.fonts import FONT_SETS, LATIN, UiFonts, font_set
 from darkstractor.formats import dds
 from darkstractor.i18n import (
+    CATALOGS,
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
     get_language,
@@ -883,21 +888,33 @@ def keys_used_in_code() -> dict[str, list[str]]:
 
 
 class TranslationCatalogTests(unittest.TestCase):
-    """Los dos catálogos tienen que poder intercambiarse sin romper nada."""
+    """Los catálogos tienen que poder intercambiarse sin romper nada.
 
-    def test_both_catalogs_have_exactly_the_same_keys(self) -> None:
-        self.assertEqual(sorted(set(en.MESSAGES) - set(es.MESSAGES)), [])
-        self.assertEqual(sorted(set(es.MESSAGES) - set(en.MESSAGES)), [])
+    Se recorren todos los registrados en `CATALOGS` y se comparan con el
+    inglés, que es el respaldo: un idioma nuevo queda cubierto sin tocar esto.
+    """
 
-    def test_each_key_uses_the_same_placeholders_in_both_languages(self) -> None:
-        for key, english in en.MESSAGES.items():
-            with self.subTest(key=key):
-                self.assertEqual(placeholders(english), placeholders(es.MESSAGES[key]))
+    def test_every_supported_language_has_a_catalog(self) -> None:
+        self.assertEqual(set(CATALOGS), set(SUPPORTED_LANGUAGES))
+        self.assertIs(CATALOGS["en"], en.MESSAGES)
+        self.assertIs(CATALOGS["es"], es.MESSAGES)
+
+    def test_every_catalog_has_exactly_the_english_keys(self) -> None:
+        for code, catalog in CATALOGS.items():
+            with self.subTest(language=code):
+                self.assertEqual(sorted(set(en.MESSAGES) - set(catalog)), [])
+                self.assertEqual(sorted(set(catalog) - set(en.MESSAGES)), [])
+
+    def test_each_key_uses_the_same_placeholders_in_every_language(self) -> None:
+        for code, catalog in CATALOGS.items():
+            for key, english in en.MESSAGES.items():
+                with self.subTest(language=code, key=key):
+                    self.assertEqual(placeholders(english), placeholders(catalog[key]))
 
     def test_no_text_is_empty(self) -> None:
-        for name, catalog in (("en", en.MESSAGES), ("es", es.MESSAGES)):
+        for code, catalog in CATALOGS.items():
             for key, value in catalog.items():
-                with self.subTest(language=name, key=key):
+                with self.subTest(language=code, key=key):
                     self.assertTrue(value.strip())
 
     def test_every_key_the_code_asks_for_exists(self) -> None:
@@ -919,6 +936,62 @@ class TranslationCatalogTests(unittest.TestCase):
     def test_each_language_is_named_in_its_own_tongue(self) -> None:
         self.assertEqual(SUPPORTED_LANGUAGES, {"en": "English", "es": "Español"})
         self.assertEqual(DEFAULT_LANGUAGE, "en")
+
+
+class FontTests(unittest.TestCase):
+    """Cada idioma usa sus familias, y si no están instaladas, las de siempre."""
+
+    INSTALLED = frozenset({"Segoe UI", "Segoe UI Semibold", "Cascadia Mono", "Microsoft YaHei UI"})
+
+    def test_latin_languages_keep_the_usual_families(self) -> None:
+        for code in ("en", "es", "fr"):
+            with self.subTest(language=code):
+                self.assertEqual(font_set(code, self.INSTALLED), LATIN)
+        self.assertEqual(LATIN.regular, "Segoe UI")
+        self.assertEqual(LATIN.mono, "Cascadia Mono")
+
+    def test_simplified_chinese_uses_yahei_when_it_is_installed(self) -> None:
+        chosen = font_set("zh-Hans", self.INSTALLED)
+        self.assertIs(chosen, FONT_SETS["zh-Hans"])
+        self.assertEqual((chosen.regular, chosen.strong_weight), ("Microsoft YaHei UI", "bold"))
+
+    def test_a_missing_family_falls_back_to_latin(self) -> None:
+        self.assertEqual(font_set("zh-Hans", {"Segoe UI", "Cascadia Mono"}), LATIN)
+
+    def test_the_interface_fonts_follow_the_language(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk no puede abrir una ventana aquí: {exc}")
+        try:
+            root.withdraw()
+            fonts = UiFonts(root)
+            default = tkfont.nametofont("TkDefaultFont", root)
+            original = default.cget("family")
+
+            fonts.apply("en")
+            self.assertEqual(fonts.body.cget("family"), "Segoe UI")
+            self.assertEqual(fonts.title.cget("family"), "Segoe UI Semibold")
+            self.assertEqual(fonts.title.cget("weight"), "normal")
+            self.assertEqual(default.cget("family"), original)
+
+            chosen = fonts.apply("zh-Hans")
+            self.assertEqual(fonts.body.cget("family"), chosen.regular)
+            self.assertEqual(fonts.heading.cget("weight"), chosen.strong_weight)
+            self.assertEqual(default.cget("family"), original if chosen == LATIN else chosen.regular)
+
+            # Volver a un idioma latino deja Tk como estaba.
+            fonts.apply("es")
+            self.assertEqual(fonts.body.cget("family"), "Segoe UI")
+            self.assertEqual(fonts.heading.cget("weight"), "normal")
+            self.assertEqual(default.cget("family"), original)
+
+            # El registro comparte una fuente por familia y no depende del idioma activo.
+            self.assertIs(fonts.log_font("en"), fonts.log_font("es"))
+            self.assertEqual(fonts.log_font("es").cget("family"), "Cascadia Mono")
+            self.assertEqual(fonts.log_font("zh-Hans").cget("family"), chosen.mono)
+        finally:
+            root.destroy()
 
 
 class TranslateTests(LanguageMixin, unittest.TestCase):
@@ -1067,6 +1140,24 @@ class CliLanguageTests(LanguageMixin, unittest.TestCase):
         self.assertIn("error: No se encontró media\\manifest.bin", err)
         code, _out, err = self._run("scan", "--game", empty)
         self.assertIn("error: media\\manifest.bin was not found", err)
+
+    def test_redirected_output_is_written_in_utf8(self) -> None:
+        # Así sale la salida redirigida en Windows: cp1252, que no tiene
+        # ideogramas. La CLI la pasa a UTF-8 sin tocar el manejo de errores.
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        empty = str(SCRATCH / "no_hay_juego")
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["--lang", "es", "scan", "--game", empty])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual((out.encoding, out.errors), ("utf-8", "strict"))
+        self.assertEqual((err.encoding, err.errors), ("utf-8", "backslashreplace"))
+        err.flush()
+        self.assertIn("No se encontró".encode("utf-8"), err.buffer.getvalue())
+        print("提取完成", file=out)
+        out.flush()
+        self.assertEqual(out.buffer.getvalue().decode("utf-8").strip(), "提取完成")
 
     def test_an_unknown_language_is_rejected(self) -> None:
         code, _out, err = self._run("--lang", "fr", "scan")

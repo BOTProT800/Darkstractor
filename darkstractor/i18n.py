@@ -21,7 +21,10 @@ from .locales import en, es
 SUPPORTED_LANGUAGES = {"en": "English", "es": "Español"}
 DEFAULT_LANGUAGE = "en"
 
-_CATALOGS: dict[str, dict[str, str]] = {"en": en.MESSAGES, "es": es.MESSAGES}
+#: Catálogo de cada idioma de `SUPPORTED_LANGUAGES`. Es público para que los
+#: tests recorran todos los idiomas sin nombrarlos uno a uno: un idioma nuevo
+#: queda comprobado solo con registrarlo aquí.
+CATALOGS: dict[str, dict[str, str]] = {"en": en.MESSAGES, "es": es.MESSAGES}
 _current = DEFAULT_LANGUAGE
 
 
@@ -53,7 +56,7 @@ def t(key: str, **params: object) -> str:
     """
     unformatted: str | None = None
     for code in (_current, DEFAULT_LANGUAGE):
-        template = _CATALOGS[code].get(key)
+        template = CATALOGS[code].get(key)
         if template is None:
             continue
         try:

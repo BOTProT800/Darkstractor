@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import sys
 from pathlib import Path
 
 from . import __version__
@@ -20,6 +22,23 @@ from .service import (
     list_obp_members,
     scan_game,
 )
+
+
+def use_utf8_when_redirected() -> None:
+    """Escribe en UTF-8 la salida que no va a una consola.
+
+    En la consola de Windows Python ya escribe en Unicode, pero si la salida va
+    a un archivo o a una tubería usa la página de códigos del sistema (cp1252
+    en Europa y América), que no tiene ideogramas: un texto en chino lanzaría
+    ``UnicodeEncodeError`` en mitad de la extracción. Cada flujo conserva su
+    manejo de errores, porque ``reconfigure`` lo devolvería a "strict".
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = getattr(stream, "encoding", None)
+        if reconfigure is None or not encoding or codecs.lookup(encoding).name == "utf-8":
+            continue
+        reconfigure(encoding="utf-8", errors=stream.errors)
 
 
 def initial_language(argv: list[str] | None = None) -> str:
@@ -69,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    use_utf8_when_redirected()
     set_language(initial_language(argv))
     parser = build_parser()
     args = parser.parse_args(argv)

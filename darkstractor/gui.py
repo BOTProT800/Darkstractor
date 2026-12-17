@@ -11,6 +11,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .errors import CancelledError, DarkstractorError
+from .fonts import UiFonts
 from .formats import dds
 from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_language, t
 from .models import Archive, Entry
@@ -89,6 +90,7 @@ class DarkstractorApp(tk.Tk):
         self._status: tuple[str, dict[str, object]] = ("status.ready", {})
         self._summary: tuple[str, dict[str, object]] = ("summary.not_scanned", {})
 
+        self.fonts = UiFonts(self)
         self._configure_styles()
         self._build_ui()
         self._apply_language()
@@ -107,12 +109,12 @@ class DarkstractorApp(tk.Tk):
         style.theme_use("clam")
         style.configure("TFrame", background="#111317")
         style.configure("Panel.TFrame", background="#1a1e24")
-        style.configure("TLabel", background="#111317", foreground="#e7eaf0", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", font=("Segoe UI Semibold", 22), foreground="#f2f4f8")
+        style.configure("TLabel", background="#111317", foreground="#e7eaf0", font=self.fonts.body)
+        style.configure("Title.TLabel", font=self.fonts.title, foreground="#f2f4f8")
         style.configure("Muted.TLabel", foreground="#9299a6")
-        style.configure("Accent.TButton", font=("Segoe UI Semibold", 10), padding=(16, 9), background="#8b5cf6", foreground="white")
+        style.configure("Accent.TButton", font=self.fonts.strong, padding=(16, 9), background="#8b5cf6", foreground="white")
         style.map("Accent.TButton", background=[("active", "#9d72f8"), ("disabled", "#3d344f")])
-        style.configure("TButton", font=("Segoe UI", 10), padding=(12, 8), background="#292f38", foreground="#eef0f5")
+        style.configure("TButton", font=self.fonts.body, padding=(12, 8), background="#292f38", foreground="#eef0f5")
         style.map("TButton", background=[("active", "#343c48")])
         style.configure("TEntry", fieldbackground="#0f1216", foreground="#edf0f5", insertcolor="white", padding=7)
         style.configure("TCombobox", fieldbackground="#0f1216", foreground="#edf0f5", padding=5)
@@ -132,7 +134,7 @@ class DarkstractorApp(tk.Tk):
         style.map("TCheckbutton", background=[("active", "#111317")])
         style.configure("Treeview", background="#171b20", fieldbackground="#171b20", foreground="#dfe3ea", rowheight=28, borderwidth=0)
         style.map("Treeview", background=[("selected", "#6d4cc2")], foreground=[("selected", "white")])
-        style.configure("Treeview.Heading", background="#242a33", foreground="#cdd2dc", font=("Segoe UI Semibold", 9), relief="flat")
+        style.configure("Treeview.Heading", background="#242a33", foreground="#cdd2dc", font=self.fonts.heading, relief="flat")
         style.map("Treeview.Heading", background=[("active", "#303744")])
         style.configure("TNotebook", background="#111317", borderwidth=0)
         style.configure("TNotebook.Tab", background="#1a1e24", foreground="#aeb5c0", padding=(14, 8))
@@ -200,7 +202,7 @@ class DarkstractorApp(tk.Tk):
         pane.add(left, weight=2)
         pane.add(right, weight=5)
 
-        self.containers_label = ttk.Label(left, background="#1a1e24", foreground="#aeb5c0", font=("Segoe UI Semibold", 9))
+        self.containers_label = ttk.Label(left, background="#1a1e24", foreground="#aeb5c0", font=self.fonts.heading)
         self.containers_label.pack(anchor="w", pady=(0, 8))
         self.archive_tree = ttk.Treeview(left, columns=("type", "count", "size"), show="tree headings", selectmode="browse")
         self.archive_tree.column("#0", width=150)
@@ -212,7 +214,7 @@ class DarkstractorApp(tk.Tk):
 
         top_right = ttk.Frame(right, style="Panel.TFrame")
         top_right.pack(fill="x", pady=(0, 8))
-        self.files_label = ttk.Label(top_right, background="#1a1e24", foreground="#aeb5c0", font=("Segoe UI Semibold", 9))
+        self.files_label = ttk.Label(top_right, background="#1a1e24", foreground="#aeb5c0", font=self.fonts.heading)
         self.files_label.pack(side="left")
         self.back_button = ttk.Button(top_right, command=self.back_from_package, state="disabled")
         self.back_button.pack(side="left", padx=(12, 6))
@@ -284,7 +286,7 @@ class DarkstractorApp(tk.Tk):
             relief="flat",
             padx=10,
             pady=8,
-            font=("Cascadia Mono", 9),
+            font=self.fonts.log_font(get_language()),
             state="disabled",
         )
         self.log_window.grid(row=5, column=0, sticky="nsew", padx=22, pady=(0, 18))
@@ -296,6 +298,7 @@ class DarkstractorApp(tk.Tk):
         guarda la clave y no la etiqueta. Las líneas que ya están en el
         registro se quedan en su idioma.
         """
+        self.fonts.apply(get_language())
         self.subtitle_label.configure(text=t("gui.subtitle"))
         self.language_label.configure(text=t("gui.language"))
         self.language_var.set(SUPPORTED_LANGUAGES[get_language()])
@@ -459,8 +462,13 @@ class DarkstractorApp(tk.Tk):
         )
 
     def _append_log(self, message: str) -> None:
+        # Cada línea lleva la fuente del idioma en que se escribió, como
+        # conserva su texto: cambiar de idioma no la repinta.
+        language = get_language()
+        tag = f"lang-{language}"
+        self.log_window.tag_configure(tag, font=self.fonts.log_font(language))
         self.log_window.configure(state="normal")
-        self.log_window.insert("end", message.rstrip() + "\n")
+        self.log_window.insert("end", message.rstrip() + "\n", (tag,))
         self.log_window.see("end")
         self.log_window.configure(state="disabled")
 
