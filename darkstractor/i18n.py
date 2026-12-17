@@ -14,17 +14,17 @@ y los parámetros, con nombre, se rellenan con ``str.format``.
 
 from __future__ import annotations
 
-from .locales import en, es
+from .locales import en, es, zh_hans
 
 #: Cada idioma se nombra en su propia lengua y nunca se traduce: quien no
 #: entiende el idioma activo tiene que poder reconocer el suyo.
-SUPPORTED_LANGUAGES = {"en": "English", "es": "Español"}
+SUPPORTED_LANGUAGES = {"en": "English", "es": "Español", "zh-Hans": "简体中文"}
 DEFAULT_LANGUAGE = "en"
 
 #: Catálogo de cada idioma de `SUPPORTED_LANGUAGES`. Es público para que los
 #: tests recorran todos los idiomas sin nombrarlos uno a uno: un idioma nuevo
 #: queda comprobado solo con registrarlo aquí.
-CATALOGS: dict[str, dict[str, str]] = {"en": en.MESSAGES, "es": es.MESSAGES}
+CATALOGS: dict[str, dict[str, str]] = {"en": en.MESSAGES, "es": es.MESSAGES, "zh-Hans": zh_hans.MESSAGES}
 _current = DEFAULT_LANGUAGE
 
 

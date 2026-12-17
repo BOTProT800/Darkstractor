@@ -247,7 +247,9 @@ class DarkstractorApp(tk.Tk):
         entry_frame.pack(fill="both", expand=True)
         self.entry_tree = ttk.Treeview(entry_frame, columns=("kind", "size", "offset"), show="headings", selectmode="extended")
         self.entry_tree["displaycolumns"] = ("kind", "size", "offset")
-        self.entry_tree.column("kind", width=95)
+        # "UPAK-SEGMENT" ocupa 88 px en Segoe UI y 96 en Microsoft YaHei UI,
+        # que dibuja las letras latinas más anchas: con 95 se cortaba en chino.
+        self.entry_tree.column("kind", width=110)
         self.entry_tree.column("size", width=100, anchor="e")
         self.entry_tree.column("offset", width=115, anchor="e")
         # Treeview necesita #0 visible para mostrar la ruta.

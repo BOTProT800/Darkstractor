@@ -31,7 +31,7 @@ from darkstractor.i18n import (
     set_language,
     t,
 )
-from darkstractor.locales import en, es
+from darkstractor.locales import en, es, zh_hans
 from darkstractor.formats.bnk import parse_bank_media
 from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
@@ -571,8 +571,10 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(load_settings(self.config), {"game": "C:/juego", "collision": "skip"})
 
     def test_the_language_survives_saving_and_loading(self) -> None:
-        save_settings({"language": "es"}, self.config)
-        self.assertEqual(load_settings(self.config), {"language": "es"})
+        for code in ("es", "zh-Hans"):
+            with self.subTest(language=code):
+                save_settings({"language": code}, self.config)
+                self.assertEqual(load_settings(self.config), {"language": code})
 
     def test_an_unknown_saved_language_falls_back_to_english(self) -> None:
         self.config.write_text('{"language": "fr"}', encoding="utf-8")
@@ -914,6 +916,7 @@ class TranslationCatalogTests(unittest.TestCase):
         self.assertEqual(set(CATALOGS), set(SUPPORTED_LANGUAGES))
         self.assertIs(CATALOGS["en"], en.MESSAGES)
         self.assertIs(CATALOGS["es"], es.MESSAGES)
+        self.assertIs(CATALOGS["zh-Hans"], zh_hans.MESSAGES)
 
     def test_every_catalog_has_exactly_the_english_keys(self) -> None:
         for code, catalog in CATALOGS.items():
@@ -950,8 +953,19 @@ class TranslationCatalogTests(unittest.TestCase):
         self.assertEqual(kinds - ids, {"unknown"})
 
     def test_each_language_is_named_in_its_own_tongue(self) -> None:
-        self.assertEqual(SUPPORTED_LANGUAGES, {"en": "English", "es": "Español"})
+        self.assertEqual(SUPPORTED_LANGUAGES, {"en": "English", "es": "Español", "zh-Hans": "简体中文"})
         self.assertEqual(DEFAULT_LANGUAGE, "en")
+
+    def test_no_chinese_text_was_left_in_english(self) -> None:
+        # Si el inglés tiene palabras fuera de los marcadores, el chino tiene
+        # que tener ideogramas: así se cazan las claves copiadas sin traducir.
+        # "{name}: {note}" o "{width}x{height}" no tienen nada que traducir.
+        ideograph = re.compile("[\u4e00-\u9fff]")
+        for key, english in en.MESSAGES.items():
+            literal = "".join(text for text, *_ in string.Formatter().parse(english))
+            if re.search("[A-Za-z]{2,}", literal):
+                with self.subTest(key=key):
+                    self.assertRegex(zh_hans.MESSAGES[key], ideograph)
 
 
 class FontTests(unittest.TestCase):
@@ -1041,6 +1055,9 @@ class TranslateTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(resolve_language(None), "en")
         self.assertEqual(resolve_language("fr"), "en")
         self.assertEqual(resolve_language("es"), "es")
+        self.assertEqual(resolve_language("zh-Hans"), "zh-Hans")
+        # Solo el código exacto: "zh" o "zh-CN" no se adivinan.
+        self.assertEqual(resolve_language("zh"), "en")
         self.assertEqual(set_language("fr"), "en")
         self.assertEqual(get_language(), "en")
 
@@ -1068,13 +1085,25 @@ class LocalizedOutputTests(LanguageMixin, unittest.TestCase):
             scan_game(self.empty)
         self.assertEqual(str(caught.exception), f"No se encontró media\\manifest.bin en {self.empty}")
 
+    def test_a_real_error_comes_out_in_chinese_with_zh_hans(self) -> None:
+        set_language("zh-Hans")
+        with self.assertRaises(DarkstractorError) as caught:
+            scan_game(self.empty)
+        self.assertEqual(str(caught.exception), f"在 {self.empty} 中找不到 media\\manifest.bin")
+
+    def test_counts_keep_their_number_format_in_chinese(self) -> None:
+        set_language("zh-Hans")
+        self.assertEqual(
+            t("status.visible_entries", context="media.upak", count=12345), "media.upak：12,345 个可见条目"
+        )
+
     def test_kind_ids_are_neutral_and_only_their_label_is_translated(self) -> None:
         data = make_obp([(2, b"", b"MODEL" + bytes(16)), (13, b"", b"raro"), (6, b"", make_dds())], named=False)
         source = SCRATCH / "tipos.upak"
         try:
             source.write_bytes(data)
             outer = Entry("tipos.", 0, len(data), source, "upak-segment")
-            for language in ("en", "es"):
+            for language in SUPPORTED_LANGUAGES:
                 with self.subTest(language=language):
                     set_language(language)
                     members = list_obp_members(outer)
@@ -1088,6 +1117,8 @@ class LocalizedOutputTests(LanguageMixin, unittest.TestCase):
             self.assertEqual([kind_label(m.kind) for m in members], ["model", "type 13", "dds"])
             set_language("es")
             self.assertEqual([kind_label(m.kind) for m in members], ["modelo", "tipo 13", "dds"])
+            set_language("zh-Hans")
+            self.assertEqual([kind_label(m.kind) for m in members], ["模型", "类型 13", "dds"])
         finally:
             source.unlink(missing_ok=True)
 
@@ -1141,6 +1172,27 @@ class CliLanguageTests(LanguageMixin, unittest.TestCase):
         self.assertIn("Extractor de Darksiders II Deathinitive Edition", out)
         self.assertIn("mostrar el inventario", out)
         self.assertIn("idioma de la interfaz", out)
+
+    def test_lang_zh_hans_changes_the_help(self) -> None:
+        code, out, _err = self._run("--lang", "zh-Hans", "--help")
+        self.assertEqual(code, 0)
+        self.assertIn("Darksiders II Deathinitive Edition 提取工具", out)
+        self.assertIn("显示清单", out)
+        self.assertIn("界面语言", out)
+
+    def test_a_chinese_error_survives_a_redirected_cp1252_output(self) -> None:
+        # Antes de la fase 1 esto lanzaba UnicodeEncodeError al escribir el error.
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        empty = str(SCRATCH / "no_hay_juego")
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["--lang", "zh-Hans", "scan", "--game", empty])
+        self.assertEqual(caught.exception.code, 2)
+        err.flush()
+        self.assertEqual(
+            err.buffer.getvalue().decode("utf-8").strip(), f"error: 在 {empty} 中找不到 media\\manifest.bin"
+        )
 
     def test_the_saved_language_applies_and_lang_overrides_it(self) -> None:
         self._save_language("es")
