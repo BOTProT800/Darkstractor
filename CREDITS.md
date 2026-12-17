@@ -10,7 +10,7 @@ Each entry states whether the component **is redistributed inside this repositor
 ## Redistribution status
 
 **This repository redistributes no third-party binaries or code.** Verified on 2026-08-26,
-re-checked on 2026-08-27 and again on 2026-11-01, through three separate checks:
+re-checked on 2026-08-27, on 2026-11-01 and again on 2026-11-27, through three separate checks:
 
 - `git ls-files` across the whole tree: every tracked file is original code, documentation or
   configuration. There is no `vendor/` or `tools/` directory, and no binaries.
@@ -18,7 +18,10 @@ re-checked on 2026-08-27 and again on 2026-11-01, through three separate checks:
   rules of the form `!path/something.exe` forcing an executable to be tracked.
 - [pyproject.toml](pyproject.toml): `dependencies = []`. Every `import` in the package resolves
   to the Python standard library (`zlib`, `struct`, `tkinter`, `pathlib`, `threading`, `shutil`,
-  `argparse`...).
+  `argparse`, `ctypes`...).
+- The 3D viewer added on 2026-11-27 calls `user32.dll`, `gdi32.dll` and `opengl32.dll` through
+  `ctypes`. They are part of Windows, loaded from the system at run time: nothing of them is
+  tracked or shipped, and the graphics driver behind `opengl32.dll` is the user's own.
 
 No third-party code is therefore linked or combined with our own, and the choice of the MIT
 License conflicts with no external license in the current state of the tree.
@@ -58,8 +61,8 @@ License conflicts with no external license in the current state of the tree.
 - **Source:** no URL cited in the repository.
 - **License:** **Unknown — needs verification.**
 - **Verified in:** nothing verifiable in the repo. It is named in the README (lines 18 and 28)
-  and its behaviour is cited as a reference in the comment at
-  [darkstractor/service.py:495](darkstractor/service.py:495).
+  and its behaviour is cited as a reference in the comment inside `recover_all_zlib`, in
+  [darkstractor/service.py](darkstractor/service.py).
 - **Redistribution:** **No.** It is not invoked as a process either.
 - **Added:** 2026-08-22 (mentioned in the first commit)
 - **Use:** consulted as a behavioural reference.
@@ -110,12 +113,19 @@ License conflicts with no external license in the current state of the tree.
 
 - **Author(s):** the PyInstaller Development Team.
 - **Source:** https://github.com/pyinstaller/pyinstaller
-- **License:** **GPL-2.0-or-later WITH a bootloader exception — needs verification** against the
-  `COPYING.txt` of the exact version the workflow installs. The exception is what allows the
-  bootloader to be linked into an application that is not GPL; without it, shipping the
-  executable would drag Darkstractor into the GPL. This has to be confirmed, not assumed.
+- **License:** **GPL-2.0-or-later WITH a bootloader exception**, confirmed on 2026-11-27 for
+  **PyInstaller 6.22.3**: its `COPYING.txt` gives "unlimited permission to link or embed
+  compiled bootloader and related files into combinations with other programs" and to
+  distribute them, and says the bootloader files are also under Apache-2.0. The exception is
+  what allows the bootloader to be linked into an application that is not GPL; without it,
+  shipping the executable would drag Darkstractor into the GPL. The release workflow installs
+  whatever version is current, so the check has to be repeated for the version that builds a
+  published binary.
 - **Verified in:** nothing verifiable in the repo. PyInstaller is not tracked here; it is
-  installed by [.github/workflows/release.yml](.github/workflows/release.yml) at build time.
+  installed by [.github/workflows/release.yml](.github/workflows/release.yml) at build time. The
+  check above read `pyinstaller-6.22.3.dist-info/licenses/COPYING.txt` and the package metadata
+  in a throwaway virtual environment, used on 2026-11-27 to confirm that
+  [darkstractor.spec](darkstractor.spec) still builds an executable that opens the 3D viewer.
 - **Redistribution:** **Not in the repository.** But the `Darkstractor.exe` the recipe produces
   **embeds PyInstaller's bootloader and the CPython runtime**. Publishing that file is
   redistributing third-party binaries, so before any release is cut, the licenses of those
@@ -247,7 +257,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Added:** 2026-08-22. Retired on 2026-08-27 with the texture-replacement pipeline, and
   reinstated on 2026-11-09 for the preview window, which needs to decode the pixels and not just
   validate the header.
-- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py). The previous,
+- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), and since
+  2026-11-27 also [darkstractor/textures.py](darkstractor/textures.py), which reuses its header
+  reader and mipmap selection to hand DXT levels to OpenGL as they are stored. The previous,
   header-only version is `git show b132e3e:darkstractor/formats/dds.py`.
 - **Use:** original implementation based on a publicly documented format.
 - **Modified?:** Not applicable — nothing external was taken to modify.
@@ -278,6 +290,107 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   the `IHDR`, `IDAT` and `IEND` chunks with their CRC-32, the colour types for greyscale, RGB and
   RGBA, and the per-row filter byte. It is what lets the preview reach the interface without
   writing any image to disk or depending on an external library.
+
+### Wavefront OBJ and MTL file formats
+
+- **Author(s):** Wavefront Technologies, later Alias|Wavefront (the formats). The OBJ text is
+  the `.obj` appendix of the manual of Wavefront's Advanced Visualizer and names no individual
+  author; the MTL text is an excerpt of "FILE FORMATS, Version 4.2, October 1995", whose
+  documentation it credits to Diane Ramey, Linda Rose and Lisa Tyerman, as stated on the page.
+  Both are mirrored by Paul Bourke.
+- **Source:** https://paulbourke.net/dataformats/obj/ and https://paulbourke.net/dataformats/mtl/
+  (both reachable and on topic, checked 2026-11-27).
+- **License:** **Unknown — needs verification** for the OBJ text, which shows no copyright or
+  license statement. The MTL text carries "Copyright 1995 Alias|Wavefront, Inc. All rights
+  reserved." and no open license. Nothing of either text was copied: only the file formats are
+  followed, so neither imposes conditions on our code.
+- **Verified in:** nothing verifiable in the repo — only the specifications were read.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/formats/obj.py](darkstractor/formats/obj.py), called from
+  `_export_models` in [darkstractor/service.py](darkstractor/service.py).
+- **Use:** consulted as a reference; the writer is our own implementation.
+- **Modified?:** Not applicable.
+- **What it gave us:** the `v`, `vt`, `vn`, `f v/vt/vn`, `o`, `g`, `usemtl` and `mtllib`
+  statements, indices that start at 1, and the rule that a face whose vertices run
+  counter-clockwise faces the viewer, which is why the game's clockwise triangles are reversed
+  on export; and, for the `.mtl`, `newmtl`, `Ka`, `Kd`, `Ks`, `d`, `illum` and `map_Kd`, with
+  `illum 1` as plain diffuse shading. How the game's own axes, winding and V coordinate map onto
+  OBJ was measured on the installed game, not taken from these pages.
+
+### OpenGL 1.1 specification
+
+- **Author(s):** Mark Segal and Kurt Akeley, edited by Chris Frazier, as stated on the cover
+  of the document; published by Silicon Graphics, Inc., and now hosted by the Khronos Group.
+- **Source:** "The OpenGL Graphics System: A Specification (Version 1.1)", 4 March 1997,
+  https://registry.khronos.org/OpenGL/specs/gl/glspec11.pdf (reachable, checked 2026-11-27).
+- **License:** the document carries "Copyright (c) 1992-1997 Silicon Graphics, Inc." and a
+  notice that forbids copying it without written consent. Nothing of its text was copied: only
+  the interface it describes is used, so it imposes nothing on our code.
+- **Verified in:** nothing verifiable in the repo — only the specification was read.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/gl.py](darkstractor/gl.py) and
+  [darkstractor/viewer3d.py](darkstractor/viewer3d.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** section 2.8, "Vertex Arrays": `VertexPointer`, `NormalPointer` and
+  `TexCoordPointer` take a stride, which is what lets the viewer hand the `.2` buffers to
+  OpenGL without rearranging a single vertex, and `DrawElements` draws them from the `uint16`
+  indices as stored. It also settled what OpenGL 1.1 offers on its own — display lists,
+  fixed-function lighting, polygon modes — so that the viewer works with the software
+  renderer that every Windows ships.
+
+### Khronos OpenGL Registry and EXT_texture_compression_s3tc
+
+- **Author(s):** The Khronos Group Inc. (the registry); the extension specification is
+  maintained in the same registry.
+- **Source:** https://github.com/KhronosGroup/OpenGL-Registry (`xml/gl.xml`) and
+  https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_compression_s3tc.txt
+  (version 1.6, 15 July 2013), both reachable and on topic, checked 2026-11-27.
+- **License:** `gl.xml` declares `SPDX-License-Identifier: Apache-2.0` in its header, a
+  permissive license compatible with MIT. The extension text states no license that was
+  checked. Nothing of either was copied.
+- **Verified in:** nothing verifiable in the repo — the files were read online.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** the constants at the top of [darkstractor/gl.py](darkstractor/gl.py), and
+  the S3TC upload in [darkstractor/textures.py](darkstractor/textures.py) and
+  [darkstractor/viewer3d.py](darkstractor/viewer3d.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** a cross-check of the numeric values of the OpenGL constants the viewer
+  uses, and from the extension the four S3TC formats (`0x83F0` to `0x83F3`), that they are
+  uploaded with `CompressedTexImage2D` — OpenGL 1.3 or `ARB_texture_compression`, so the
+  function has to be fetched at run time — and that DXT1 blocks take 8 bytes and DXT3 and DXT5
+  blocks 16.
+
+### Microsoft documentation of WGL and the pixel format
+
+- **Author(s):** Microsoft.
+- **Source:** Microsoft Learn, the pages for `PIXELFORMATDESCRIPTOR`, `ChoosePixelFormat`,
+  `SetPixelFormat`, `SwapBuffers`, `wglCreateContext`, `wglMakeCurrent` and
+  `wglGetProcAddress` under https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
+  (all reachable and on topic, checked 2026-11-27). The layout of `PIXELFORMATDESCRIPTOR`, the
+  `PFD_*` flags and the OpenGL 1.1 constants were also read from the Windows SDK headers
+  installed on the development machine (`um/wingdi.h` and `um/gl/GL.h`, SDK 10.0.26100.0).
+- **License:** **the license of the documentation has not been verified**; the pages showed no
+  license footer. `GL.h` carries a Silicon Graphics notice that forbids copying the file: it was
+  not copied. Only the values of the constants and the structure layout, which are the
+  interface of Windows itself, are used.
+- **Verified in:** nothing verifiable in the repo — the pages were read online and the headers
+  on the development machine; neither is tracked here.
+- **Redistribution:** **No — only consulted.**
+- **Added:** 2026-11-27
+- **Where it is used:** [darkstractor/gl.py](darkstractor/gl.py).
+- **Use:** consulted as a reference.
+- **Modified?:** Not applicable.
+- **What it gave us:** how to put an OpenGL context on the window of a Tk frame: which DLL each
+  function lives in (`ChoosePixelFormat`, `SetPixelFormat` and `SwapBuffers` in `gdi32`, the
+  `wgl*` functions in `opengl32`), that a window's pixel format can be set only once — which
+  is why the viewer throws away its window when the context fails — that the pixel format has
+  to be chosen before `wglCreateContext`, and that functions beyond OpenGL 1.1 are reached
+  through `wglGetProcAddress` with a context current.
 
 ## History
 
@@ -406,6 +519,7 @@ entry moves here, dated, when the material it describes stops being used.
    ([darkstractor.spec](darkstractor.spec)) but **no binary has been published**. The `.exe`
    bundles PyInstaller's bootloader and the CPython runtime, which is the exact situation point 4
    describes. Before the first release: confirm PyInstaller's bootloader exception in the
-   `COPYING.txt` of the version being used, ship the PSF license for the bundled CPython and
+   `COPYING.txt` of the version being used (done for 6.22.3 on 2026-11-27; the workflow does not
+   pin a version), ship the PSF license for the bundled CPython and
    PyInstaller's own notice alongside the download, and state which release of each was used.
    Adding the recipe imposes nothing; publishing the binary does.

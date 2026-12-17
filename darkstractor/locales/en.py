@@ -27,7 +27,7 @@ MESSAGES: dict[str, str] = {
     "gui.col_path": "Path",
     "gui.back": "← Back",
     "gui.open_package": "Open package",
-    "gui.view_image": "View image",
+    "gui.view": "View",
     "gui.filter": "Filter",
     "gui.split_internal": "Split internal resources (DDS, .2, BMAT, O3D…)",
     "gui.if_exists": "If it exists:",
@@ -57,12 +57,20 @@ MESSAGES: dict[str, str] = {
     "status.cancelled": "Extraction cancelled",
     "status.preview": "{name}: {label}, {width}x{height}",
     "status.preview_failed": "Could not open the preview",
+    "status.model": "{name}: {parts} parts, {vertices:,} vertices, {triangles:,} triangles",
+    "status.gl_unavailable": "OpenGL is not available: extract the model to get its .obj",
     "status.error": "The operation ended with an error",
     # Diálogos.
-    "dialog.select_texture": "Select a single texture from the list.",
-    "dialog.only_dds": (
-        "For now only the DDS textures inside a package can be viewed.\n\n"
-        "Open the package and pick one of its DDS entries."
+    "dialog.select_viewable": "Select a single texture, model or object from the list.",
+    "dialog.not_viewable": (
+        "Only the DDS textures, .2 models and .o3d objects inside a package can be viewed.\n\n"
+        "Open the package and pick one of them."
+    ),
+    "dialog.gl_unavailable": (
+        "OpenGL could not be started on this computer, so the model cannot be shown here.\n\n"
+        "{error}\n\n"
+        "Extract it instead: next to every .2 an .obj is written, which opens in Blender "
+        "or any other 3D program."
     ),
     "dialog.select_package": "Select a single UPAK package to open it.",
     "dialog.no_table_title": "Package without an internal table",
@@ -88,6 +96,26 @@ MESSAGES: dict[str, str] = {
     "preview.reduced_mipmap": "reduced view at {width}x{height} (mipmap {level})",
     "preview.capped": "{detail}, the most the preview draws",
     "preview.complete": "full detail",
+    # Visor 3D.
+    "viewer.title": "Model viewer",
+    "viewer.title_named": "Model viewer — {name}",
+    "viewer.frame": "Frame",
+    "viewer.wireframe": "Wireframe",
+    "viewer.solid": "Solid",
+    "viewer.hide_textures": "Hide textures",
+    "viewer.show_textures": "Show textures",
+    "viewer.textures": "{found} of {total} materials with texture",
+    "viewer.hint": "Left button: rotate  •  Right button: pan  •  Wheel: zoom",
+    "viewer.parts": "PARTS",
+    "viewer.col_part": "Part",
+    "viewer.col_vertices": "Vertices",
+    "viewer.col_triangles": "Triangles",
+    "viewer.counts": "{vertices:,} vertices  •  {triangles:,} triangles",
+    "viewer.counts_hidden": (
+        "{vertices:,} of {total_vertices:,} vertices  •  {triangles:,} of {total_triangles:,} triangles"
+    ),
+    "viewer.missing": "{count} parts are in other packages and are not shown",
+    "viewer.renderer": "OpenGL: {renderer}",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "model",
     "kind.lighting": "lighting",
@@ -111,6 +139,9 @@ MESSAGES: dict[str, str] = {
     "log.files_written": "Done: {count} files written",
     "log.bank_unreadable": "Could not read the bank {name}: {error}",
     "log.bank_split": "Bank {name}: {count} .wem split into {folder}",
+    "log.model_exported": "Model {name}: {submeshes} submeshes, {vertices:,} vertices, {triangles:,} triangles",
+    "log.model_unreadable": "The model {name} was not converted to OBJ: {error}",
+    "log.materials_unreadable": "The materials of the package could not be read: {error}",
     "log.extracted": "Extracted: {name}",
     "log.extracted_size": "Extracted: {name} ({size})",
     "log.extracted_stream": "Extracted {name}: {size}",
@@ -195,6 +226,35 @@ MESSAGES: dict[str, str] = {
     "error.dds_bits": "Uncompressed DDS with {bits} bits per pixel, not supported",
     "error.dds_truncated": "The DDS is truncated: {needed} bytes needed and {available} present",
     "error.dds_no_alpha": "The texture has no alpha channel",
+    # Errores de BOD (.o3d, .bmat).
+    "error.bod_signature": "The file does not start with the BOD signature",
+    "error.bod_root": "The BOD tree does not start with an object",
+    "error.bod_trailing": "The BOD tree leaves {count} bytes unread",
+    "error.bod_strings": "The BOD tree defines {found} strings and its header declares {declared}",
+    "error.bod_truncated": "The BOD tree is truncated at 0x{offset:x}",
+    "error.bod_count": "Impossible BOD count at 0x{offset:x}: {count}",
+    "error.bod_string_ref": "BOD string {index} does not exist yet at 0x{offset:x}",
+    "error.bod_string_flag": "Unknown BOD string marker 0x{flag:02x} at 0x{offset:x}",
+    "error.bod_depth": "The BOD tree nests too deep at 0x{offset:x}",
+    "error.bod_object_flag": "Unknown BOD object marker 0x{flag:02x} at 0x{offset:x}",
+    "error.bod_container_flag": "Unknown BOD container marker 0x{flag:02x} at 0x{offset:x}",
+    "error.bod_type": "Unknown BOD value type 0x{kind:02x} at 0x{offset:x}",
+    # Errores de modelos .2.
+    "error.model_header": "The model header is not consistent",
+    "error.model_header_end": "The model header does not end where its geometry begins",
+    "error.model_vertex_format": "Unsupported vertex format {format} (the models in maps are not read)",
+    "error.model_material_range": "The material {name} points outside its submesh",
+    "error.model_block": "Geometry block {index} does not match its header",
+    "error.model_index_width": "Indices of {width} bytes, not supported",
+    "error.model_index_range": "Submesh {index} has an index outside its vertices",
+    "error.model_truncated": "The model is truncated at 0x{offset:x}",
+    "error.model_name": "A name in the model does not start with its marker, at 0x{offset:x}",
+    "error.object_without_meshes": "{name} has no mesh to draw in its package ({count} are in other packages)",
+    # Errores de OpenGL.
+    "error.gl_platform": "The 3D viewer needs Windows",
+    "error.gl_library": "The OpenGL libraries could not be loaded: {error}",
+    "error.gl_pixel_format": "The window has no pixel format with OpenGL ({error})",
+    "error.gl_context": "The OpenGL context could not be created ({error})",
     # Línea de órdenes.
     "cli.description": "Darksiders II Deathinitive Edition extractor",
     "cli.lang_help": "interface language",
