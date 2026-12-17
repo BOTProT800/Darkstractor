@@ -49,9 +49,11 @@ python run_darkstractor.py
 
 On Windows you can also double-click `Darkstractor.pyw` to start without an extra console.
 
-If you would rather not install Python at all, tagged releases publish a standalone
-`Darkstractor.exe` built from [darkstractor.spec](darkstractor.spec). While no release has been
-cut, run from source as above.
+If you would rather not install Python at all, download `Darkstractor.exe` from the
+[Releases](https://github.com/BOTProT800/Darkstractor/releases) page and run it: it is built from
+[darkstractor.spec](darkstractor.spec) and carries its own Python runtime. The
+`THIRD-PARTY-NOTICES.txt` published next to it lists the third-party software inside the
+executable, the exact versions and their licenses.
 
 The default path already points to:
 

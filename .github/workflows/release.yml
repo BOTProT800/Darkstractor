@@ -29,8 +29,35 @@ jobs:
         with:
           python-version: "3.12"
 
+      # La etiqueta, la versión del paquete y el CHANGELOG tienen que decir lo
+      # mismo, y de su sección salen las notas de la release: sin etiquetas
+      # previas ni PRs, --generate-notes no dejaba más que un enlace.
+      - name: Comprobar la versión y sacar sus notas del CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: python
+        run: |
+          import os, re, sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".")
+          import darkstractor
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          if version != darkstractor.__version__:
+              sys.exit(f"La etiqueta dice {version} y el paquete {darkstractor.__version__}")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S
+          )
+          if section is None or not section.group(1).strip():
+              sys.exit(f"CHANGELOG.md no tiene una sección para {version}")
+          Path("release-notes.md").write_text(section.group(1).strip() + "\n", encoding="utf-8")
+
+      # Versión fija: la licencia del bootloader se comprobó para esta, y el
+      # aviso de terceros dice cuál se usó. Cambiarla obliga a repetir la
+      # comprobación en CREDITS.md.
       - name: Instalar las herramientas de empaquetado
-        run: python -m pip install --upgrade build pyinstaller
+        run: python -m pip install --upgrade build "pyinstaller==6.22.3"
 
       - name: Construir la rueda
         run: python -m build --wheel --sdist
@@ -50,6 +77,7 @@ jobs:
           name: Darkstractor-windows
           path: |
             dist/Darkstractor.exe
+            dist/THIRD-PARTY-NOTICES.txt
             dist/*.whl
             dist/*.tar.gz
 
@@ -59,6 +87,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$env:GITHUB_REF_NAME"
-          dist/Darkstractor.exe dist/*.whl dist/*.tar.gz
+          dist/Darkstractor.exe dist/THIRD-PARTY-NOTICES.txt dist/*.whl dist/*.tar.gz
           --title "Darkstractor $env:GITHUB_REF_NAME"
-          --generate-notes
+          --notes-file release-notes.md

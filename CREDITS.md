@@ -10,7 +10,8 @@ Each entry states whether the component **is redistributed inside this repositor
 ## Redistribution status
 
 **This repository redistributes no third-party binaries or code.** Verified on 2026-08-26,
-re-checked on 2026-08-27, on 2026-11-01 and again on 2026-11-27, through three separate checks:
+re-checked on 2026-08-27, on 2026-11-01, on 2026-11-27 and again on 2026-12-16, through three
+separate checks:
 
 - `git ls-files` across the whole tree: every tracked file is original code, documentation or
   configuration. There is no `vendor/` or `tools/` directory, and no binaries.
@@ -23,8 +24,17 @@ re-checked on 2026-08-27, on 2026-11-01 and again on 2026-11-27, through three s
   `ctypes`. They are part of Windows, loaded from the system at run time: nothing of them is
   tracked or shipped, and the graphics driver behind `opengl32.dll` is the user's own.
 
-No third-party code is therefore linked or combined with our own, and the choice of the MIT
-License conflicts with no external license in the current state of the tree.
+**The releases do redistribute third-party binaries.** From `0.5.0` on, each GitHub release
+attaches `Darkstractor.exe`, which embeds the CPython runtime, with the libraries of its Windows
+build, and PyInstaller's bootloader. None of it is tracked here: [darkstractor.spec](darkstractor.spec)
+takes it from the build machine and writes `THIRD-PARTY-NOTICES.txt` with the exact versions, the
+embedded binaries and their license texts, which ships inside the executable and next to it in
+the release. See [CPython Windows runtime](#cpython-windows-runtime) and [PyInstaller](#pyinstaller).
+
+No third-party code is linked or combined with our own in the tree, and the choice of the MIT
+License conflicts with no external license, neither there nor in the released executable: its
+components are under permissive licenses or, for the bootloader, under the exception that
+allows it.
 
 ## Tools
 
@@ -118,26 +128,79 @@ License conflicts with no external license in the current state of the tree.
   compiled bootloader and related files into combinations with other programs" and to
   distribute them, and says the bootloader files are also under Apache-2.0. The exception is
   what allows the bootloader to be linked into an application that is not GPL; without it,
-  shipping the executable would drag Darkstractor into the GPL. The release workflow installs
-  whatever version is current, so the check has to be repeated for the version that builds a
-  published binary.
+  shipping the executable would drag Darkstractor into the GPL. Since 2026-12-16 the release
+  workflow pins this version (`pyinstaller==6.22.3`) and the notice of each release names it;
+  moving the pin means repeating this check first.
 - **Verified in:** nothing verifiable in the repo. PyInstaller is not tracked here; it is
   installed by [.github/workflows/release.yml](.github/workflows/release.yml) at build time. The
   check above read `pyinstaller-6.22.3.dist-info/licenses/COPYING.txt` and the package metadata
   in a throwaway virtual environment, used on 2026-11-27 to confirm that
   [darkstractor.spec](darkstractor.spec) still builds an executable that opens the 3D viewer.
-- **Redistribution:** **Not in the repository.** But the `Darkstractor.exe` the recipe produces
-  **embeds PyInstaller's bootloader and the CPython runtime**. Publishing that file is
-  redistributing third-party binaries, so before any release is cut, the licenses of those
-  components must accompany it and the exact source release of each must be stated. See
-  [Open compliance obligations](#open-compliance-obligations), point 5.
+  Re-read on 2026-12-16 in the same file of a fresh 6.22.3 install, used to build `0.5.0` locally.
+- **Redistribution:** **Yes, inside the released `Darkstractor.exe`; not in the repository.**
+  The executable embeds PyInstaller's bootloader, redistributed under its exception. Its
+  `COPYING.txt` travels with every release in `THIRD-PARTY-NOTICES.txt`, inside the executable
+  and as a release asset, next to the version used and a link to its source tag.
 - **Added:** 2026-09-02
 - **Where it is used:** [darkstractor.spec](darkstractor.spec) and
   [.github/workflows/release.yml](.github/workflows/release.yml)
-- **Use:** invoked as a build tool. No line of its code is copied or adapted.
+- **Use:** invoked as a build tool; its compiled bootloader is embedded as is in the executable.
+  No line of its source is copied or adapted.
 - **Modified?:** No.
 - **What it gave us:** a single-file Windows executable, so the tool reaches people who do not
   have Python installed. Nothing in Darkstractor imports it or depends on it at runtime.
+
+### CPython Windows runtime
+
+- **Author(s):** the Python Software Foundation and the CPython contributors. The libraries its
+  Windows build bundles keep their own authors, named in its `LICENSE.txt` and in CPython's
+  documentation.
+- **Source:** the official Windows build, https://www.python.org/downloads/windows/; source at
+  https://github.com/python/cpython, tag `v<version>`, whose `PCbuild/get_externals.bat` pins the
+  exact version of each bundled library (for 3.12.5: bzip2 1.0.8, libffi 3.4.4, OpenSSL 3.0.13,
+  Tcl/Tk 8.6.13).
+- **License:** **PSF-2.0** for CPython. Its Windows `LICENSE.txt` adds the licenses of bzip2
+  (BSD-style), libffi (MIT), OpenSSL 3 (Apache-2.0) and Tcl/Tk (BSD-style), and conditions on the
+  Microsoft Distributable Code it links, the Visual C++ runtime. The acknowledgements for other
+  incorporated software (zlib, libmpdec, liblzma...) are in
+  https://docs.python.org/3.12/license.html. None requires offering source or relicensing
+  Darkstractor; the Microsoft conditions are discussed in
+  [Open compliance obligations](#open-compliance-obligations), point 5.
+- **Verified in:** nothing verifiable in the repo. Read on 2026-12-16 in the `LICENSE.txt` of the
+  CPython 3.12.5 installation that built `0.5.0` locally; `THIRD-PARTY-NOTICES.txt` reproduces
+  the `LICENSE.txt` of whichever installation builds each release.
+- **Redistribution:** **Yes, inside the released `Darkstractor.exe`; not in the repository.** A
+  local build of `0.5.0` embedded `python312.dll` and its extension modules (`_ctypes`,
+  `_tkinter`, `_hashlib`, `_decimal`...), `VCRUNTIME140.dll`, `libcrypto-3.dll`, `libffi-8.dll`,
+  `zlib1.dll`, `tcl86t.dll`, `tk86t.dll` and the Tcl/Tk script library; the exact list of each
+  release is in its notice. `ucrtbase.dll` and the `api-ms-win-*` API sets are excluded on
+  purpose: they belong to Windows 10 and 11.
+- **Added:** 2026-12-16 (the recipe existed since 2026-09-02, but no binary had been published).
+- **Where it is used:** [darkstractor.spec](darkstractor.spec) and
+  [.github/workflows/release.yml](.github/workflows/release.yml), which builds with Python 3.12.
+- **Use:** copied as is: its binaries are embedded unmodified.
+- **Modified?:** No.
+- **What it gave us:** the interpreter and Tk inside the executable, so Darkstractor runs on a
+  machine without Python.
+
+### PyPA `build` and `setuptools`
+
+- **Author(s):** the Python Packaging Authority (PyPA) contributors.
+- **Source:** https://github.com/pypa/build and https://github.com/pypa/setuptools
+- **License:** **MIT** for both, checked on 2026-12-16 for `build` 1.6.1 and `setuptools` 84.2.1.
+- **Verified in:** nothing verifiable in the repo. Read in the `License-Expression` metadata and
+  the `LICENSE` files of their `.dist-info`, in the throwaway environment that built `0.5.0`
+  locally.
+- **Redistribution:** **No.** They only produce the wheel and the sdist attached to each release,
+  and a local build of `0.5.0` confirmed that both contain nothing but Darkstractor's own files
+  and metadata. `setuptools` is pulled by `[build-system]` as `setuptools>=77`.
+- **Added:** 2026-09-02, recorded here on 2026-12-16.
+- **Where it is used:** [pyproject.toml](pyproject.toml) and
+  [.github/workflows/release.yml](.github/workflows/release.yml)
+- **Use:** invoked as build tools. No line of their code is copied or adapted.
+- **Modified?:** No.
+- **What it gave us:** the wheel and the source distribution of each release, built from
+  `pyproject.toml`.
 
 ## Adapted code
 
@@ -507,19 +570,29 @@ entry moves here, dated, when the material it describes stops being used.
    open, outside the scope of that audit: **offzip**, **wwiser** and **vgmstream**. No code of
    theirs is here — offzip is cited only as a behavioural reference, the other two only as tools
    recommended to the user — so none of them imposes anything today.
-3. **No outstanding source-code obligations.** Since no third-party GPL or LGPL binaries are
-   redistributed, there are no external license texts to ship and no corresponding source to
-   offer. The only obligation in force is MIT's own: anyone redistributing Darkstractor must
-   keep the copyright notice and the text of [LICENSE](LICENSE).
-4. **No binary bundles to audit.** No executables are tracked, so there is no case of a package
-   dragging in components from other projects (FFmpeg DLLs, say) under their own license. If a
-   packaged tool is ever tracked, its contents must be reviewed component by component and each
-   one given its own notice.
-5. **The Windows executable is not cleared yet.** The build recipe exists
-   ([darkstractor.spec](darkstractor.spec)) but **no binary has been published**. The `.exe`
-   bundles PyInstaller's bootloader and the CPython runtime, which is the exact situation point 4
-   describes. Before the first release: confirm PyInstaller's bootloader exception in the
-   `COPYING.txt` of the version being used (done for 6.22.3 on 2026-11-27; the workflow does not
-   pin a version), ship the PSF license for the bundled CPython and
-   PyInstaller's own notice alongside the download, and state which release of each was used.
-   Adding the recipe imposes nothing; publishing the binary does.
+3. **No source-code obligations.** The released executable embeds third-party binaries (point 5),
+   but none under terms that require offering source: PyInstaller's bootloader is
+   GPL-2.0-or-later with an exception that lets it be embedded and distributed freely (and is also
+   Apache-2.0), and CPython's Windows build is under permissive licenses. What is owed is their
+   license texts, shipped in `THIRD-PARTY-NOTICES.txt`, and MIT's own: anyone redistributing
+   Darkstractor must keep the copyright notice and the text of [LICENSE](LICENSE).
+4. **One binary bundle, audited.** No executables are tracked in the repository. The only bundle
+   is the released `Darkstractor.exe`, reviewed component by component on 2026-12-16: every
+   binary it embeds comes from the CPython installation that builds it, and the notice lists them
+   for each release. If a packaged tool is ever tracked, its contents must be reviewed the same
+   way and each component given its own notice.
+5. **The Windows executable: cleared for `0.5.0`, with one point to review.** Done on
+   2026-12-16. The release workflow pins PyInstaller 6.22.3, whose bootloader exception was
+   confirmed. [darkstractor.spec](darkstractor.spec) writes `THIRD-PARTY-NOTICES.txt` with the
+   exact versions of CPython, Tcl/Tk and PyInstaller, links to their source tags, the list of
+   embedded binaries and the texts of CPython's `LICENSE.txt` and PyInstaller's `COPYING.txt`; the
+   notice travels inside the executable and as a release asset, and the build stops if a license
+   text is missing. `ucrtbase.dll` and the `api-ms-win-*` DLLs, which PyInstaller had picked up
+   from the Windows Performance Toolkit on the build machine's `PATH`, are excluded. **To
+   review:** for the Visual C++ runtime it ships (`VCRUNTIME140.dll`), CPython's license says that
+   whoever redistributes it must bind end users to terms that protect it at least as much as
+   Microsoft's own. The notice reproduces that clause unaltered, and Darkstractor's MIT license
+   says nothing about it; any program that bundles the official CPython build inherits the same
+   clause, but it is the one condition the notice alone may not settle. **Before changing the
+   PyInstaller pin or the Python version of the release**, repeat the bootloader check and read
+   the list of binaries in the new notice.

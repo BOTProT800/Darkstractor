@@ -5,10 +5,13 @@ All notable changes to Darkstractor are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-No version has been tagged yet: the entries below are reconstructed from the commit history, not
-from releases. `0.4.0` describes the state of the tree at commit `839467e`.
+`0.5.0` is the first version published as a release on GitHub. The earlier ones were never
+tagged: their entries are reconstructed from the commit history, and `0.4.0` describes the state
+of the tree at commit `839467e`.
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-16
 
 ### Added
 
@@ -25,8 +28,11 @@ from releases. `0.4.0` describes the state of the tree at commit `839467e`.
 - Every `.py` and `.pyw` carries the two SPDX header lines required by `AGENTS.md`.
 - Packaging metadata in `pyproject.toml` (author, license, URLs, classifiers), a
   `darkstractor-gui` entry point that starts without a console, and this changelog.
-- A Windows executable built with PyInstaller, published from a tag. See the licensing note in
-  [CREDITS.md](CREDITS.md) before publishing one.
+- A standalone Windows executable, `Darkstractor.exe`, built with PyInstaller and attached to
+  each release, for people who do not have Python installed. It embeds the CPython runtime and
+  PyInstaller's bootloader, so every release also ships `THIRD-PARTY-NOTICES.txt`: the exact
+  versions used, the list of bundled binaries and their license texts. The same file travels
+  inside the executable.
 - A preview window for the DDS textures inside a package: double-click one, or select it and
   press **View image**, and it is drawn without extracting anything. The decoder is pure Python
   and covers DXT1, DXT3, DXT5, BC4, BC5 and the uncompressed 8, 16, 24 and 32-bit layouts, with
