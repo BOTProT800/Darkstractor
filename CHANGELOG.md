@@ -11,6 +11,21 @@ of the tree at commit `839467e`.
 
 ## [Unreleased]
 
+### Added
+
+- Simplified Chinese (`zh-Hans`, shown as 简体中文 in the selector) for the interface, the
+  command line and every message, the 3D viewer included. It is a draft that no native speaker
+  has reviewed yet. In Chinese the interface uses Microsoft YaHei UI, a font that comes with
+  Windows.
+
+### Changed
+
+- The columns of `scan` and `members` on the command line are padded by their width in the
+  terminal instead of by their number of characters, so a type in Chinese, whose characters
+  take two columns each, no longer pushes the size and the path out of line.
+- The type column of the GUI's file list is wider (110 px instead of 95): `UPAK-SEGMENT` was cut
+  off in fonts that draw Latin letters wider than Segoe UI, such as Microsoft YaHei UI.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

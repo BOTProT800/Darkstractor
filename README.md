@@ -36,7 +36,8 @@ out into the output folder you pick, and the game files are left exactly as they
   be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node,
   and every material wears its colour texture, found through its `.bmat`.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
-- Interface, command line and messages in English or Spanish, switchable while it runs.
+- Interface, command line and messages in English, Spanish or Simplified Chinese, switchable
+  while it runs.
 - Requires no QuickBMS, no offzip and no external Python packages.
 
 ## Quick start
@@ -78,10 +79,11 @@ The **Split internal resources** option extracts each member under its own name.
 keeps the secondary segments as `.obp`.
 
 The interface starts in English. The **Language** selector in the top-right corner switches it
-to Spanish (or back) at once, without restarting, and the choice is remembered. On the command
-line, `--lang en` or `--lang es` goes before the subcommand and overrides the saved choice for
-that run. The language never changes what an extraction produces: file and folder names stay
-the same in both.
+to Spanish or Simplified Chinese (简体中文) at once, without restarting, and the choice is
+remembered. On the command line, `--lang en`, `--lang es` or `--lang zh-Hans` goes before the
+subcommand and overrides the saved choice for that run. The language never changes what an
+extraction produces: file and folder names stay the same in all of them. In Chinese the
+interface uses Microsoft YaHei UI, a font that comes with Windows.
 
 ## Command line
 
@@ -116,6 +118,12 @@ Help, messages and errors in Spanish:
 
 ```powershell
 python -m darkstractor --lang es --help
+```
+
+Or in Simplified Chinese:
+
+```powershell
+python -m darkstractor --lang zh-Hans --help
 ```
 
 ## What each container produces
@@ -160,6 +168,9 @@ python -m darkstractor --lang es --help
   game goes up to 4096 px) are shown reduced, though they are extracted whole. It does not read
   the DX10 variant (BC6H, BC7), which none of the game's textures uses. Lightmaps, normal maps
   and masks are shown as stored, so many of them do not look like pictures.
+- The Simplified Chinese translation is a draft that no native speaker has reviewed yet.
+  Corrections are welcome; the terms it uses are listed at the top of
+  `darkstractor/locales/zh_hans.py`, so that a fix can keep them consistent.
 
 ## Tests
 
