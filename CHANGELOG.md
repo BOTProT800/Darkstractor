@@ -11,6 +11,8 @@ of the tree at commit `839467e`.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - Simplified Chinese (`zh-Hans`, shown as 简体中文 in the selector) for the interface, the
