@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import sys
+import unicodedata
 from pathlib import Path
 
 from . import __version__
@@ -39,6 +40,36 @@ def use_utf8_when_redirected() -> None:
         if reconfigure is None or not encoding or codecs.lookup(encoding).name == "utf-8":
             continue
         reconfigure(encoding="utf-8", errors=stream.errors)
+
+
+def display_width(text: str) -> int:
+    """Columnas que ocupa ``text`` en una terminal.
+
+    Los ideogramas y las formas de ancho completo ocupan dos columnas, y las
+    marcas combinantes ninguna. ``str.ljust`` y ``{:16}`` cuentan caracteres,
+    así que un tipo en chino descuadraba las columnas que van detrás.
+    """
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def pad(text: str, width: int) -> str:
+    """``text`` con espacios a la derecha hasta ocupar ``width`` columnas."""
+    return text + " " * max(0, width - display_width(text))
+
+
+def archive_line(name: str, kind: str, entries: int, size: int) -> str:
+    """Una fila de ``scan``."""
+    return f"{pad(name, 24)} {pad(kind, 8)} {entries:7}  {human_size(size):>10}"
+
+
+def member_line(kind: str, size: int, name: str) -> str:
+    """Una fila de ``members``: el tipo va en el idioma activo."""
+    return f"{pad(kind_label(kind), 16)} {human_size(size):>10}  {name}"
 
 
 def initial_language(argv: list[str] | None = None) -> str:
@@ -102,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan":
             for archive in archives:
                 size = archive.path.stat().st_size if archive.path.is_file() else sum(entry.size for entry in archive.entries)
-                print(f"{archive.name:24} {archive.kind:8} {len(archive.entries):7}  {human_size(size):>10}")
+                print(archive_line(archive.name, archive.kind, len(archive.entries), size))
             return 0
 
         if args.command == "members":
@@ -116,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                     found = True
                     print(f"[{entry.name}]")
                     for member in list_obp_members(entry):
-                        print(f"{kind_label(member.kind):16} {human_size(member.size):>10}  {member.name}")
+                        print(member_line(member.kind, member.size, member.name))
             if not found:
                 parser.error(t("cli.no_package"))
             return 0

@@ -2059,5 +2059,41 @@ class TextureLookupTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(found.by_material["base_maska01"].data[:3], b"\xff\x00\x00")
 
 
+class CliColumnsTests(LanguageMixin, unittest.TestCase):
+    """Las columnas de la CLI se alinean por columnas de terminal, no por caracteres."""
+
+    def test_display_width_counts_wide_characters_twice(self) -> None:
+        self.assertEqual(cli.display_width("dds"), 3)
+        self.assertEqual(cli.display_width("模型"), 4)
+        self.assertEqual(cli.display_width("类型 13"), 7)
+        self.assertEqual(cli.display_width("："), 2)
+        # Una marca combinante no ocupa columna propia.
+        self.assertEqual(cli.display_width("e\u0301"), 1)
+
+    def test_pad_fills_up_to_the_width_and_never_cuts(self) -> None:
+        self.assertEqual(cli.pad("模型", 6), "模型  ")
+        self.assertEqual(cli.display_width(cli.pad("模型", 16)), 16)
+        self.assertEqual(cli.pad("animation", 4), "animation")
+
+    def test_members_rows_line_up_in_every_language(self) -> None:
+        # El nombre del miembro empieza en la misma columna sea cual sea el
+        # idioma y el tipo, también con un tipo traducido al chino.
+        name = "media/characters/death/death.2"
+        starts = set()
+        for language in SUPPORTED_LANGUAGES:
+            set_language(language)
+            for kind in ("obp-model", "obp-dds", "obp-type-13"):
+                with self.subTest(language=language, kind=kind):
+                    line = cli.member_line(kind, 381_859, name)
+                    self.assertTrue(line.endswith(name))
+                    starts.add(cli.display_width(line[: -len(name)]))
+        # Tipo en 16 columnas, un espacio, tamaño en 10 y dos espacios.
+        self.assertEqual(starts, {16 + 1 + 10 + 2})
+
+    def test_scan_rows_keep_their_columns(self) -> None:
+        line = cli.archive_line("media.upak", "upak", 1138, 7_150_000_000)
+        self.assertEqual(line, f"{'media.upak':24} {'upak':8} {1138:7}  {cli.human_size(7_150_000_000):>10}")
+
+
 if __name__ == "__main__":
     unittest.main()
