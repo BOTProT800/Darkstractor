@@ -11,6 +11,12 @@ of the tree at commit `839467e`.
 
 ## [Unreleased]
 
+### Added
+
+- Each release on GitHub now shows Darkstractor's license, which until now only the repository
+  page did: the notes end with a License section that names the MIT License and links to its
+  text, and `LICENSE.txt` is attached next to `Darkstractor.exe`.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -51,7 +51,21 @@ jobs:
           )
           if section is None or not section.group(1).strip():
               sys.exit(f"CHANGELOG.md no tiene una sección para {version}")
-          Path("release-notes.md").write_text(section.group(1).strip() + "\n", encoding="utf-8")
+
+          # GitHub enseña la licencia en la portada del repositorio, pero no en
+          # las releases. Se cita lo que diga LICENSE, con un párrafo por línea:
+          # en la página de una release, cada salto de línea se ve.
+          license_name, _, copyright_notice = Path("LICENSE").read_text(encoding="utf-8").splitlines()[:3]
+          license_url = "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/blob/{GITHUB_REF_NAME}/LICENSE".format_map(os.environ)
+          notes = [
+              section.group(1).strip(),
+              "### License",
+              f"Darkstractor is released under the [{license_name}]({license_url}), attached here as "
+              f"`LICENSE.txt`. {copyright_notice}.",
+              "The third-party software inside `Darkstractor.exe` keeps its own licenses, listed in "
+              "`THIRD-PARTY-NOTICES.txt`.",
+          ]
+          Path("release-notes.md").write_text("\n\n".join(notes) + "\n", encoding="utf-8")
 
       # Versión fija: la licencia del bootloader se comprobó para esta, y el
       # aviso de terceros dice cuál se usó. Cambiarla obliga a repetir la
@@ -72,11 +86,17 @@ jobs:
           Write-Output "Darkstractor.exe: $mb MB"
           if ($exe.Length -lt 5MB) { throw "El ejecutable pesa $mb MB: el bundle parece incompleto" }
 
+      # La que va dentro del ejecutable no se ve desde fuera. Con extensión, para
+      # que en Windows se abra con un doble clic.
+      - name: Poner la licencia junto al ejecutable
+        run: Copy-Item LICENSE dist/LICENSE.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: Darkstractor-windows
           path: |
             dist/Darkstractor.exe
+            dist/LICENSE.txt
             dist/THIRD-PARTY-NOTICES.txt
             dist/*.whl
             dist/*.tar.gz
@@ -87,6 +107,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$env:GITHUB_REF_NAME"
-          dist/Darkstractor.exe dist/THIRD-PARTY-NOTICES.txt dist/*.whl dist/*.tar.gz
+          dist/Darkstractor.exe dist/LICENSE.txt dist/THIRD-PARTY-NOTICES.txt dist/*.whl dist/*.tar.gz
           --title "Darkstractor $env:GITHUB_REF_NAME"
           --notes-file release-notes.md
