@@ -23,6 +23,7 @@ Glosario, para que un mismo término no cambie de un texto a otro:
     vista previa 预览 · visor 查看器 · cabecera 头部 · tabla 表
     bloque/chunk 数据块 · payload 数据区 · flujo 流 · banco de sonido 音频库
     desplazamiento 偏移 · firma 签名 · marcador 标记 · truncado 已截断
+    hueso 骨骼 · paleta de huesos 骨骼表 · pose de bind 绑定姿势
 """
 
 from __future__ import annotations
@@ -265,6 +266,8 @@ MESSAGES: dict[str, str] = {
     "error.model_block": "几何数据块 {index} 与其头部不符",
     "error.model_index_width": "{width} 字节的索引，不受支持",
     "error.model_index_range": "子网格 {index} 中有超出其顶点范围的索引",
+    "error.model_bone_range": "子网格 {index} 有顶点绑定到其骨骼表之外的骨骼",
+    "error.model_bind": "骨骼 {name} 的绑定姿势无法求逆",
     "error.model_truncated": "模型在 0x{offset:x} 处截断",
     "error.model_name": "模型中 0x{offset:x} 处的名称不以其标记开头",
     "error.object_without_meshes": "{name} 在其包中没有可绘制的网格（{count} 个位于其他包中）",

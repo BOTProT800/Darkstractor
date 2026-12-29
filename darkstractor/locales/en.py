@@ -247,6 +247,8 @@ MESSAGES: dict[str, str] = {
     "error.model_block": "Geometry block {index} does not match its header",
     "error.model_index_width": "Indices of {width} bytes, not supported",
     "error.model_index_range": "Submesh {index} has an index outside its vertices",
+    "error.model_bone_range": "Submesh {index} has a vertex tied to a bone outside its palette",
+    "error.model_bind": "The bone {name} has a bind pose that cannot be inverted",
     "error.model_truncated": "The model is truncated at 0x{offset:x}",
     "error.model_name": "A name in the model does not start with its marker, at 0x{offset:x}",
     "error.object_without_meshes": "{name} has no mesh to draw in its package ({count} are in other packages)",

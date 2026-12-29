@@ -21,14 +21,16 @@ from pathlib import PurePosixPath
 from threading import Event
 
 from .errors import DarkstractorError
-from .formats.bod import parse_bod
+from .formats.bod import read_bod
 from .formats.deathinitive_obp import parse_deathinitive_obp
-from .formats.model import Model, Submesh, parse_model
+from .formats.model import Bone, Model, Submesh, parse_model
 from .formats.object3d import (
     IDENTITY,
     Matrix,
+    Node,
     column_major,
     node_transforms,
+    skeleton_nodes,
     transform_point,
     visuals,
 )
@@ -46,6 +48,12 @@ class ScenePart:
     transform: tuple[float, ...] | None
     #: Caja ya transformada: (mín x, y, z, máx x, y, z), o ``None`` si vacía.
     bounds: tuple[float, ...] | None
+    #: Nombre con el que se exporta: el de su `.2` y su número de submalla.
+    name: str = ""
+    #: Los huesos de la paleta de la submalla, en el orden de sus índices.
+    bones: list[Bone] = field(default_factory=list)
+    #: Nodo del objeto que coloca la pieza, si es estática.
+    node: str | None = None
 
     @property
     def materials(self) -> list[str]:
@@ -58,6 +66,8 @@ class Scene:
     parts: list[ScenePart]
     #: Mallas que pide un `.o3d` y no están en su paquete.
     missing: list[str] = field(default_factory=list)
+    #: Árbol de nodos del `.o3d`; vacío en un `.2` suelto.
+    nodes: list[Node] = field(default_factory=list)
 
     @property
     def vertex_count(self) -> int:
@@ -88,10 +98,25 @@ def _label(submesh: Submesh, prefix: str = "") -> str:
     return f"{prefix}{names}"
 
 
+def _part_name(mesh: str, number: int) -> str:
+    return f"{mesh}_{number:02d}"
+
+
+def _palette(model: Model, submesh: Submesh) -> list[Bone]:
+    return [model.bones[position] for position in submesh.bones]
+
+
 def scene_from_model(name: str, model: Model) -> Scene:
+    mesh = name[:-2] if name.casefold().endswith(".2") else name
     return Scene(
         name,
-        [ScenePart(_label(submesh), submesh, None, submesh.bounds()) for submesh in model.submeshes],
+        [
+            ScenePart(
+                _label(submesh), submesh, None, submesh.bounds(),
+                name=_part_name(mesh, number), bones=_palette(model, submesh),
+            )
+            for number, submesh in enumerate(model.submeshes)
+        ],
     )
 
 
@@ -103,8 +128,8 @@ def load_scene(entry: Entry, *, cancel: Event | None = None) -> Scene:
     if entry.kind != "obp-o3d":
         raise DarkstractorError(t("dialog.not_viewable"))
 
-    tree = parse_bod(read_member_bytes(entry, cancel=cancel))
-    wanted = visuals(tree)
+    document = read_bod(read_member_bytes(entry, cancel=cancel))
+    wanted = visuals(document.root)
     base = int(entry.metadata["obp_base"])
     segment_size = int(entry.metadata["obp_size"])
     archive = parse_deathinitive_obp(entry.source, base=base, size=segment_size)
@@ -121,7 +146,8 @@ def load_scene(entry: Entry, *, cancel: Event | None = None) -> Scene:
             )
     contents = read_obp_members(entry.source, base, segment_size, archive, needed, cancel=cancel)
     models = {index: parse_model(data) for index, data in contents.items()}
-    nodes = node_transforms(tree)
+    nodes = skeleton_nodes(document.root, document.hashes)
+    transforms = node_transforms(nodes)
 
     parts: list[ScenePart] = []
     missing: list[str] = []
@@ -131,15 +157,19 @@ def load_scene(entry: Entry, *, cancel: Event | None = None) -> Scene:
             missing.append(f"{visual.mesh_name} #{visual.mesh_id}")
             continue
         submesh = models[index].submeshes[visual.mesh_id]
-        matrix = IDENTITY if submesh.skinned else nodes.get(visual.ref_node or "", IDENTITY)
+        node = visual.ref_node if not submesh.skinned and visual.ref_node in transforms else None
+        matrix = transforms[node] if node else IDENTITY
         parts.append(
             ScenePart(
                 _label(submesh, f"{visual.mesh_name} #{visual.mesh_id}: "),
                 submesh,
                 None if matrix is IDENTITY else column_major(matrix),
                 _moved_bounds(submesh.bounds(), matrix),
+                name=_part_name(visual.mesh_name, visual.mesh_id),
+                bones=_palette(models[index], submesh),
+                node=node,
             )
         )
     if not parts:
         raise DarkstractorError(t("error.object_without_meshes", name=name, count=len(missing)))
-    return Scene(name, parts, missing)
+    return Scene(name, parts, missing, nodes)

@@ -32,11 +32,15 @@ el de su nodo, y es esta transformación la que las coloca.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .bod import CLASS_KEY
 
 Matrix = tuple[tuple[float, float, float, float], ...]
+Vector = tuple[float, float, float]
+#: (x, y, z, w)
+Quaternion = tuple[float, float, float, float]
 
 IDENTITY: Matrix = (
     (1.0, 0.0, 0.0, 0.0),
@@ -55,6 +59,20 @@ class Visual:
     mesh_name: str
     mesh_id: int
     ref_node: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Node:
+    """Un ``Node3D`` del árbol ``Skeleton``: un hueso, un enganche, una cámara…"""
+
+    name: str
+    #: Posición del padre en la lista de `skeleton_nodes`; -1 en las raíces.
+    parent: int
+    position: tuple[float, float, float]
+    #: Grados sobre X, Y y Z.
+    rotation: tuple[float, float, float]
+    #: El hash de su nombre en el archivo, con el que lo citan los ``.anm``.
+    name_hash: int | None = None
 
 
 def visuals(tree: dict) -> list[Visual]:
@@ -98,10 +116,37 @@ def _vector(value: object) -> tuple[float, float, float]:
     return (0.0, 0.0, 0.0)
 
 
-def node_matrix(node: dict) -> Matrix:
-    """``T(Position) · Rz · Ry · Rx`` de un ``Node3D``."""
-    x, y, z = _vector(node.get("Position"))
-    rx, ry, rz = _vector(node.get("Rotation"))
+def skeleton_nodes(tree: dict, hashes: Mapping[str, int] | None = None) -> list[Node]:
+    """Los nodos del objeto en una lista, cada uno detrás de su padre.
+
+    El nivel superior es un bosque: junto a la raíz de los huesos cuelgan
+    cámaras, enganches de efectos y volúmenes de colisión.
+    """
+    found: list[Node] = []
+    skeleton = tree.get("Skeleton")
+    if not isinstance(skeleton, dict):
+        return found
+    hashes = hashes or {}
+    pending = [(child, -1) for child in reversed(skeleton.get("Children") or [])]
+    while pending:
+        item, parent = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        if item.get(CLASS_KEY) == NODE_CLASS:
+            name = item.get("Name")
+            name = name if isinstance(name, str) else ""
+            found.append(
+                Node(name, parent, _vector(item.get("Position")), _vector(item.get("Rotation")), hashes.get(name))
+            )
+            parent = len(found) - 1
+        pending.extend((child, parent) for child in reversed(item.get("Children") or []))
+    return found
+
+
+def node_matrix(node: Node) -> Matrix:
+    """``T(Position) · Rz · Ry · Rx``: del espacio del nodo al de su padre."""
+    x, y, z = node.position
+    rx, ry, rz = node.rotation
     matrix: Matrix = ((1.0, 0.0, 0.0, x), (0.0, 1.0, 0.0, y), (0.0, 0.0, 1.0, z), IDENTITY[3])
     for axis, angle in ((2, rz), (1, ry), (0, rx)):
         if angle:
@@ -109,25 +154,79 @@ def node_matrix(node: dict) -> Matrix:
     return matrix
 
 
-def node_transforms(tree: dict) -> dict[str, Matrix]:
-    """Transformación de cada nodo del esqueleto en el espacio del objeto."""
-    found: dict[str, Matrix] = {}
-    skeleton = tree.get("Skeleton")
-    if not isinstance(skeleton, dict):
-        return found
-    pending = [(child, IDENTITY) for child in skeleton.get("Children") or []]
-    while pending:
-        node, parent = pending.pop()
-        if not isinstance(node, dict):
-            continue
-        world = parent
-        if node.get(CLASS_KEY) == NODE_CLASS:
-            world = multiply(parent, node_matrix(node))
-            name = node.get("Name")
-            if isinstance(name, str):
-                found.setdefault(name, world)
-        pending.extend((child, world) for child in node.get("Children") or [])
+def world_matrices(nodes: Sequence[Node]) -> list[Matrix]:
+    """La transformación de cada nodo en el espacio del objeto."""
+    found: list[Matrix] = []
+    for node in nodes:
+        local = node_matrix(node)
+        found.append(local if node.parent < 0 else multiply(found[node.parent], local))
     return found
+
+
+def node_transforms(nodes: Sequence[Node]) -> dict[str, Matrix]:
+    """Como `world_matrices`, pero por el nombre del nodo."""
+    found: dict[str, Matrix] = {}
+    for node, matrix in zip(nodes, world_matrices(nodes)):
+        if node.name:
+            found.setdefault(node.name, matrix)
+    return found
+
+
+def invert(matrix: Matrix) -> Matrix:
+    """La inversa de una transformación afín (la última fila es 0, 0, 0, 1)."""
+    (a, b, c, x), (d, e, f, y), (g, h, i, z), _last = matrix
+    minors = (e * i - f * h, f * g - d * i, d * h - e * g)
+    scale = 1.0 / (a * minors[0] + b * minors[1] + c * minors[2])
+    rows = (
+        (minors[0] * scale, (c * h - b * i) * scale, (b * f - c * e) * scale),
+        (minors[1] * scale, (a * i - c * g) * scale, (c * d - a * f) * scale),
+        (minors[2] * scale, (b * g - a * h) * scale, (a * e - b * d) * scale),
+    )
+    return (*((*row, -(row[0] * x + row[1] * y + row[2] * z)) for row in rows), IDENTITY[3])
+
+
+def multiply_quaternions(a: Quaternion, b: Quaternion) -> Quaternion:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def node_quaternion(node: Node) -> Quaternion:
+    """El giro de `node_matrix`, como cuaternión (x, y, z, w)."""
+    result: Quaternion = (0.0, 0.0, 0.0, 1.0)
+    for axis in (2, 1, 0):
+        half = math.radians(node.rotation[axis]) / 2.0
+        turn = [0.0, 0.0, 0.0, math.cos(half)]
+        turn[axis] = math.sin(half)
+        result = multiply_quaternions(result, tuple(turn))
+    return result
+
+
+def decompose(matrix: Matrix) -> tuple[Vector, Quaternion, Vector]:
+    """Posición, giro y escala de una matriz rígida, que puede ser un espejo.
+
+    Dos huesos del juego tienen la pose de bind reflejada. El espejo sale como
+    una escala de -1 en los tres ejes, que se conserva al encadenar nodos.
+    """
+    (a, b, c, x), (d, e, f, y), (g, h, i, z), _last = matrix
+    mirror = -1.0 if a * (e * i - f * h) + b * (f * g - d * i) + c * (d * h - e * g) < 0 else 1.0
+    a, b, c, d, e, f, g, h, i = (value * mirror for value in (a, b, c, d, e, f, g, h, i))
+    # Se despeja primero el componente mayor, para no dividir por casi cero.
+    if a + e + i > 0:
+        turn = (h - f, c - g, d - b, 1.0 + a + e + i)
+    elif a >= e and a >= i:
+        turn = (1.0 + a - e - i, b + d, c + g, h - f)
+    elif e >= i:
+        turn = (b + d, 1.0 + e - a - i, f + h, c - g)
+    else:
+        turn = (c + g, f + h, 1.0 + i - a - e, d - b)
+    length = math.sqrt(sum(value * value for value in turn))
+    return (x, y, z), tuple(value / length for value in turn), (mirror, mirror, mirror)
 
 
 def transform_point(matrix: Matrix, point: tuple[float, float, float]) -> tuple[float, float, float]:

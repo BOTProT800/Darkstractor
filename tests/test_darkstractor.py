@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import math
 import os
 import re
 import string
@@ -38,7 +40,22 @@ from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.formats.object3d import column_major, node_transforms, transform_point, visuals
+from darkstractor.export_glb import export_glb
+from darkstractor.formats.object3d import (
+    IDENTITY,
+    Node,
+    column_major,
+    decompose,
+    invert,
+    multiply,
+    node_matrix,
+    node_quaternion,
+    node_transforms,
+    skeleton_nodes,
+    transform_point,
+    visuals,
+)
+from darkstractor.rigs import Rig, build_skeleton, choose_rig
 from darkstractor import gl
 from darkstractor.gl import GLUnavailable
 from darkstractor.scene import load_scene, scene_from_model
@@ -1249,6 +1266,11 @@ class BodMap(dict):
     """Diccionario que se escribe como contenedor con claves (tipo 09, 01)."""
 
 
+def bod_hash(text: str) -> int:
+    """Un hash cualquiera de 8 bytes: el del juego no se conoce."""
+    return zlib.crc32(text.encode("utf-8")) << 32 | len(text)
+
+
 def make_bod(root: BodObject, *, declared_strings: int | None = None) -> bytes:
     """Serializa un árbol BOD como lo hace el juego, con sus cadenas internadas."""
     strings: list[str] = []
@@ -1261,7 +1283,7 @@ def make_bod(root: BodObject, *, declared_strings: int | None = None) -> bytes:
             return
         strings.append(text)
         raw = text.encode("utf-8")
-        body.extend(b"\x01" + bytes(8) + struct.pack("<H", len(raw)) + raw)
+        body.extend(b"\x01" + struct.pack("<QH", bod_hash(text), len(raw)) + raw)
 
     def obj(item: BodObject) -> None:
         body.append(1)
@@ -1331,6 +1353,11 @@ def sample_material() -> BodObject:
 
 
 class BodTests(LanguageMixin, unittest.TestCase):
+    def test_keeps_the_hash_of_each_string(self) -> None:
+        hashes = read_bod(make_bod(sample_material())).hashes
+        self.assertEqual(hashes["Base_MaskA01"], bod_hash("Base_MaskA01"))
+        self.assertEqual(hashes["DiffuseMap1"], bod_hash("DiffuseMap1"))
+
     def test_reads_a_material_into_a_dict(self) -> None:
         tree = parse_bod(make_bod(sample_material()))
         self.assertEqual(tree[CLASS_KEY], "Material")
@@ -1416,8 +1443,12 @@ def make_submesh(
     extra: int = 0,
     vertex_format: int | None = None,
     index_width: int = 2,
+    binds: dict[str, tuple[float, ...]] | None = None,
+    influences: list[tuple[tuple[float, ...], tuple[int, ...]]] | None = None,
 ) -> dict[str, object]:
     return {
+        "binds": binds or {},
+        "influences": influences,
         "skinned": skinned,
         "positions": positions,
         "indices": indices,
@@ -1457,8 +1488,9 @@ def make_model(submeshes: list[dict[str, object]], *, geometry_shift: int = 0) -
                 block += struct.pack("<4f", *position, 1.0)
                 block += struct.pack("<4f", *normal, normal[2])
                 block += struct.pack("<4f", 1.0, 0.0, 0.0, 1.0)
-            block += struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) * vertices
-            block += bytes(4 * vertices)
+            influences = spec["influences"] or [((1.0, 0.0, 0.0, 0.0), (0, 0, 0, 0))] * vertices
+            block += b"".join(struct.pack("<4f", *weights) for weights, _joints in influences)
+            block += b"".join(bytes(joints) for _weights, joints in influences)
         else:
             for position in positions:
                 block += struct.pack("<3f", *position)
@@ -1479,7 +1511,7 @@ def make_model(submeshes: list[dict[str, object]], *, geometry_shift: int = 0) -
         records += struct.pack("<5I", vertices, spec["format"], cursor + 8, first, second)
         records += struct.pack("<6f", -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
         for name, global_index in bones:
-            records += bod_name(name) + struct.pack("<16f", *range(16)) + struct.pack("<I", global_index)
+            records += bod_name(name) + struct.pack("<16f", *spec["binds"].get(name, range(16))) + struct.pack("<I", global_index)
         records += bod_name(spec["material"])
         part = 0 if spec["skinned"] else -1
         records += struct.pack("<6i", part, 0, vertices, 0, len(spec["indices"]), 0)
@@ -1577,6 +1609,18 @@ class ModelTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(model.submeshes[1].bones, [])
         self.assertEqual(model.submeshes[2].bones, [0, 2])
         self.assertEqual(model.bones[0].inverse_bind, tuple(float(value) for value in range(16)))
+
+    def test_weights_and_joints_come_with_each_skinned_vertex(self) -> None:
+        influences = [((0.75, 0.25, 0.0, 0.0), (1, 0, 0, 0))] * 4
+        spec = dict(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, bones=(("Bone_Head", 208), ("Bone_Jaw", 209)))
+        submesh = parse_model(make_model([make_submesh(**spec, influences=influences)])).submeshes[0]
+        self.assertEqual([list(submesh.weights.column(slot)) for slot in range(2)], [[0.75] * 4, [0.25] * 4])
+        self.assertEqual(submesh.joints, bytes((1, 0, 0, 0)) * 4)
+        static = parse_model(self._sample()).submeshes[1]
+        self.assertEqual((static.weights, static.joints), (None, b""))
+        outside = make_model([make_submesh(**spec, influences=[((1.0, 0.0, 0.0, 0.0), (2, 0, 0, 0))] * 4)])
+        with self.assertRaises(FormatError):
+            parse_model(outside)
 
     def test_bounds_come_from_the_vertices(self) -> None:
         model = parse_model(self._sample())
@@ -1810,7 +1854,7 @@ def statue_model() -> bytes:
 
 class Object3DTests(unittest.TestCase):
     def test_nodes_rotate_x_then_y_then_z_and_add_their_parent(self) -> None:
-        nodes = node_transforms(parse_bod(make_bod(sample_object())))
+        nodes = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object()))))
         self.assertEqual(sorted(nodes), ["Arm", "Root"])
         # 90° sobre Z lleva +X a +Y; luego se suman las dos posiciones.
         point = transform_point(nodes["Arm"], (1.0, 0.0, 0.0))
@@ -1819,7 +1863,7 @@ class Object3DTests(unittest.TestCase):
 
     def test_the_rotation_order_is_z_y_x(self) -> None:
         # Con X primero: +Y gira a +Z con X=90 y después Z=90 no lo mueve.
-        nodes = node_transforms(parse_bod(make_bod(sample_object(rotation=[90.0, 0.0, 90.0]))))
+        nodes = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object(rotation=[90.0, 0.0, 90.0])))))
         point = transform_point(nodes["Arm"], (0.0, 1.0, 0.0))
         for got, expected in zip(point, (10.0, 0.0, 6.0)):
             self.assertAlmostEqual(got, expected, places=5)
@@ -1836,8 +1880,422 @@ class Object3DTests(unittest.TestCase):
         )
 
     def test_column_major_is_what_opengl_expects(self) -> None:
-        matrix = node_transforms(parse_bod(make_bod(sample_object())))["Root"]
+        matrix = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object()))))["Root"]
         self.assertEqual(column_major(matrix)[12:15], (10.0, 0.0, 0.0))
+
+
+    def test_the_tree_is_listed_with_parents_before_children(self) -> None:
+        document = read_bod(make_bod(sample_object()))
+        root, arm = skeleton_nodes(document.root, document.hashes)
+        self.assertEqual((root.name, root.parent, root.position), ("Root", -1, (10.0, 0.0, 0.0)))
+        self.assertEqual((arm.name, arm.parent, arm.rotation), ("Arm", 0, (0.0, 0.0, 90.0)))
+        self.assertEqual((root.name_hash, arm.name_hash), (bod_hash("Root"), bod_hash("Arm")))
+        self.assertEqual(skeleton_nodes({}), [])
+
+    def test_the_quaternion_turns_like_the_matrix(self) -> None:
+        for rotation in ((0.0, 0.0, 0.0), (30.0, -50.0, 70.0), (180.0, 0.0, 0.0), (0.0, 180.0, 0.0), (10.0, 0.0, 180.0)):
+            with self.subTest(rotation=rotation):
+                node = Node("n", -1, (1.0, 2.0, 3.0), rotation)
+                position, turn, scale = decompose(node_matrix(node))
+                self.assertEqual((position, scale), ((1.0, 2.0, 3.0), (1.0, 1.0, 1.0)))
+                # Un cuaternión y su opuesto son el mismo giro.
+                self.assertAlmostEqual(abs(sum(a * b for a, b in zip(turn, node_quaternion(node)))), 1.0, places=9)
+
+    def test_a_mirrored_matrix_keeps_its_mirror_as_a_scale(self) -> None:
+        turned = node_matrix(Node("n", -1, (1.0, 2.0, 3.0), (30.0, -50.0, 70.0)))
+        mirrored = tuple(tuple(-value if column < 3 else value for column, value in enumerate(row)) for row in turned[:3])
+        position, turn, scale = decompose((*mirrored, IDENTITY[3]))
+        self.assertEqual((position, scale), ((1.0, 2.0, 3.0), (-1.0, -1.0, -1.0)))
+        for got, expected in zip(turn, decompose(turned)[1]):
+            self.assertAlmostEqual(got, expected)
+
+    def test_the_inverse_undoes_the_matrix(self) -> None:
+        matrix = node_matrix(Node("n", -1, (10.0, -20.0, 30.0), (30.0, -50.0, 70.0)))
+        for row, expected in zip(multiply(invert(matrix), matrix), IDENTITY):
+            for got, wanted in zip(row, expected):
+                self.assertAlmostEqual(got, wanted)
+
+
+def read_glb(data: bytes) -> tuple[dict, bytes]:
+    """El JSON y los datos de un GLB, comprobando cabecera, tamaños y alineación."""
+    magic, version, total = struct.unpack_from("<4sII", data, 0)
+    assert (magic, version, total) == (b"glTF", 2, len(data)), (magic, version, total, len(data))
+    size, kind = struct.unpack_from("<I4s", data, 12)
+    assert kind == b"JSON" and size % 4 == 0
+    document = json.loads(data[20 : 20 + size])
+    binary = data[20 + size :]
+    if binary:
+        length, kind = struct.unpack_from("<I4s", binary, 0)
+        assert kind == b"BIN\0" and length == len(binary) - 8 == document["buffers"][0]["byteLength"]
+    return document, binary[8:]
+
+
+def glb_accessor(glb: tuple[dict, bytes], index: int) -> list[tuple]:
+    """Los elementos de un accessor, cada uno como tupla."""
+    document, binary = glb
+    accessor = document["accessors"][index]
+    view = document["bufferViews"][accessor["bufferView"]]
+    letter = {5121: "B", 5123: "H", 5125: "I", 5126: "f"}[accessor["componentType"]]
+    width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[accessor["type"]]
+    size = struct.calcsize(f"<{width}{letter}")
+    assert view["byteLength"] == size * accessor["count"] and view["byteOffset"] % 4 == 0
+    return [struct.unpack_from(f"<{width}{letter}", binary, view["byteOffset"] + size * item) for item in range(accessor["count"])]
+
+
+def glb_worlds(document: dict) -> dict[str, tuple]:
+    """La matriz de cada nodo por su nombre, calculada como manda glTF."""
+    found: dict[str, tuple] = {}
+
+    def visit(index: int, above: tuple) -> None:
+        node = document["nodes"][index]
+        x, y, z, w = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
+        scale = node.get("scale", (1.0, 1.0, 1.0))
+        turn = (
+            (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+            (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+            (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+        )
+        move = node.get("translation", (0.0, 0.0, 0.0))
+        local = (*((*(a * b for a, b in zip(row, scale)), move[axis]) for axis, row in enumerate(turn)), IDENTITY[3])
+        world = multiply(above, local)
+        found[node["name"]] = world
+        for child in node.get("children", ()):
+            visit(child, world)
+
+    for index in document["scenes"][0]["nodes"]:
+        visit(index, IDENTITY)
+    return found
+
+
+def glb_points(glb: tuple[dict, bytes], name: str) -> list[tuple[float, ...]]:
+    """Dónde acaba cada vértice de un nodo con malla, ya deformado por sus huesos."""
+    document, _binary = glb
+    worlds = glb_worlds(document)
+    node = next(item for item in document["nodes"] if item["name"] == name and "mesh" in item)
+    attributes = document["meshes"][node["mesh"]]["primitives"][0]["attributes"]
+    points = glb_accessor(glb, attributes["POSITION"])
+    if "skin" not in node:
+        return [transform_point(worlds[name], point) for point in points]
+    skin = document["skins"][node["skin"]]
+    matrices = []
+    for joint, values in zip(skin["joints"], glb_accessor(glb, skin["inverseBindMatrices"])):
+        inverse = tuple(tuple(values[4 * column + row] for column in range(4)) for row in range(4))
+        matrices.append(multiply(worlds[document["nodes"][joint]["name"]], inverse))
+    found = []
+    for point, weights, joints in zip(
+        points, glb_accessor(glb, attributes["WEIGHTS_0"]), glb_accessor(glb, attributes["JOINTS_0"])
+    ):
+        moved = [transform_point(matrices[joint], point) for joint in joints]
+        found.append(tuple(sum(weight * item[axis] for weight, item in zip(weights, moved)) for axis in range(3)))
+    return found
+
+
+def to_gltf(point: tuple[float, float, float]) -> tuple[float, float, float]:
+    x, y, z = point
+    return (-x, z, y)
+
+
+#: Un esqueleto con ramas que no son del modelo: una cámara y un arma.
+RIG_NODES = [
+    Node("Camera", -1, (0.0, -100.0, 0.0), (0.0, 0.0, 0.0)),
+    Node("Root", -1, (0.0, 0.0, 30.0), (0.0, 0.0, 90.0)),
+    Node("Spine", 1, (0.0, 0.0, 10.0), (20.0, -30.0, 40.0)),
+    Node("Head", 2, (0.0, 1.0, 12.0), (0.0, 45.0, 0.0)),
+    Node("Hat", 3, (0.0, 0.0, 3.0), (0.0, 0.0, 0.0)),
+]
+
+
+def bind_of(matrix: tuple) -> tuple[float, ...]:
+    """La inversa de una postura, en el orden en que la guarda el `.2`."""
+    inverse = invert(matrix)
+    return tuple(inverse[row][column] for column in range(4) for row in range(4))
+
+
+def rig_binds(*names: str, shift: float = 0.0) -> dict[str, tuple[float, ...]]:
+    """Las binds de esos huesos en `RIG_NODES`, movidas ``shift`` sobre X."""
+    worlds = node_transforms(RIG_NODES)
+    move = ((1.0, 0.0, 0.0, shift), *IDENTITY[1:])
+    return {name: bind_of(multiply(move, worlds[name])) for name in names}
+
+
+def rig_object(nodes: list[Node], *meshes: str) -> BodObject:
+    """Un `.o3d` con ese árbol de nodos y que dibuja esos `.2`."""
+    items = [
+        BodObject("Node3D", Name=node.name, Position=BodVector(node.position), Rotation=BodVector(node.rotation), Children=[])
+        for node in nodes
+    ]
+    top = []
+    for node, item in zip(nodes, items):
+        (top if node.parent < 0 else items[node.parent].properties["Children"]).append(item)
+    return BodObject(
+        "Object3D",
+        Skeleton=BodObject("Skeleton3D", Children=top),
+        Visuals=[BodObject("SkinMeshVisual", MeshName=mesh, MeshID=0) for mesh in meshes],
+    )
+
+
+def skinned_model(binds: dict[str, tuple[float, ...]], **options: object) -> bytes:
+    bones = tuple((name, index) for index, name in enumerate(binds))
+    return make_model(
+        [make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, material="Skin", bones=bones, binds=binds, **options)]
+    )
+
+
+class RigTests(LanguageMixin, unittest.TestCase):
+    def _bones(self, binds: dict[str, tuple[float, ...]]) -> list:
+        return parse_model(skinned_model(binds)).bones
+
+    def _parents(self, joints: list) -> dict[str, str | None]:
+        return {joint.name: joints[joint.parent].name if joint.parent >= 0 else None for joint in joints}
+
+    def _assert_in_bind_pose(self, joints: list, bones: list) -> None:
+        worlds = {joint.name: joint.world for joint in joints}
+        for bone in bones:
+            inverse = tuple(tuple(bone.inverse_bind[4 * column + row] for column in range(4)) for row in range(4))
+            for row, expected in zip(multiply(worlds[bone.name], inverse), IDENTITY):
+                for got, wanted in zip(row, expected):
+                    self.assertAlmostEqual(got, wanted, places=4)
+
+    def test_a_matching_skeleton_comes_whole_without_the_other_branches(self) -> None:
+        bones = self._bones(rig_binds("Head"))
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        self.assertEqual(self._parents(joints), {"Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"})
+        self.assertEqual(joints[0].translation, (0.0, 0.0, 30.0))
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_a_bone_out_of_place_takes_the_pose_of_the_model(self) -> None:
+        bones = self._bones({**rig_binds("Spine"), **rig_binds("Head", shift=5.0)})
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        self.assertEqual([joint.name for joint in joints], ["Root", "Spine", "Head", "Hat"])
+        self._assert_in_bind_pose(joints, bones)
+        # El sombrero, que no es del modelo, sigue a la cabeza.
+        expected = transform_point(node_transforms(RIG_NODES)["Hat"], (0.0, 0.0, 0.0))
+        got = transform_point(joints[3].world, (0.0, 0.0, 0.0))
+        self.assertAlmostEqual(got[0] - expected[0], 5.0, places=4)
+
+    def test_when_no_bone_matches_only_those_of_the_model_come_out(self) -> None:
+        bones = self._bones(rig_binds("Head", "Root", shift=50.0))
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        # Spine no es del modelo: Head cuelga del hueso anterior que sí lo es.
+        self.assertEqual(self._parents(joints), {"Root": None, "Head": "Root"})
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_without_a_skeleton_the_bones_come_out_loose(self) -> None:
+        bones = self._bones(rig_binds("Head", "Spine"))
+        joints = build_skeleton(bones, None)
+        self.assertEqual(self._parents(joints), {"Head": None, "Spine": None})
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_an_impossible_bind_pose_is_a_format_error(self) -> None:
+        with self.assertRaisesRegex(FormatError, "Head"):
+            build_skeleton(self._bones({"Head": (0.0,) * 16}), None)
+
+    def test_the_choice_goes_from_the_pose_to_the_name(self) -> None:
+        bones = self._bones(rig_binds("Head"))
+        moved = [RIG_NODES[0], Node("Root", -1, (9.0, 0.0, 30.0), (0.0, 0.0, 90.0)), *RIG_NODES[2:]]
+        own = "media/characters/jailer."
+        common = "media/characters/jailer_common."
+        cases = [
+            ("the pose comes first", [Rig("b", own, moved, frozenset({"jailer"})), Rig("a", "x.", RIG_NODES)], "a"),
+            ("the one that draws the model", [Rig("a", own, RIG_NODES), Rig("b", own, RIG_NODES, frozenset({"jailer"}))], "b"),
+            ("the same package", [Rig("a", common, RIG_NODES), Rig("b", own, RIG_NODES)], "b"),
+            ("a shared package", [Rig("a", "x.", RIG_NODES), Rig("b", common, RIG_NODES)], "b"),
+            ("the closest name", [Rig("ice", common, RIG_NODES), Rig("jailer_base", common, RIG_NODES)], "jailer_base"),
+            ("one with every bone", [Rig("a", own, RIG_NODES[:3]), Rig("b", "x.", RIG_NODES)], "b"),
+        ]
+        for label, rigs, expected in cases:
+            for order in (rigs, rigs[::-1]):
+                with self.subTest(label):
+                    self.assertEqual(choose_rig(order, bones, model="Jailer", package=own).name, expected)
+        self.assertIsNone(choose_rig([Rig("a", own, RIG_NODES[:3])], bones, model="jailer", package=own))
+
+
+class GlbExportTests(LanguageMixin, unittest.TestCase):
+    def _segment(self, name: str, members: list[tuple[int, bytes, bytes]], variant: int = 0) -> Entry:
+        source = SCRATCH / f"{name.replace('/', '_')}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp(members, variant=variant))
+        return Entry(f"{name}.", 0, source.stat().st_size, source, "upak-segment")
+
+    def _output(self, name: str) -> Path:
+        output = SCRATCH / name
+        shutil.rmtree(output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        return output
+
+    def _export(self, name: str, members: list[tuple[int, bytes, bytes]], *, variant: int = 0, index: int = 0, others: tuple[Entry, ...] = ()):
+        segment = self._segment(name, members, variant)
+        archives = [Archive("media.upak", segment.source, "upak", [segment, *others])]
+        result = export_glb(list_obp_members(segment)[index], archives, self._output(f"salida_{name.replace('/', '_')}"))
+        return result, read_glb(result.path.read_bytes())
+
+    def _assert_points(self, got: list, expected: list, places: int = 4) -> None:
+        self.assertEqual(len(got), len(expected))
+        for point, wanted in zip(got, expected):
+            for a, b in zip(point, wanted):
+                self.assertAlmostEqual(a, b, places=places)
+
+    def test_a_static_model_changes_axes_winding_and_v(self) -> None:
+        result, glb = self._export(
+            "glb_estatico",
+            [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Stone")]))],
+        )
+        document, _binary = glb
+        self.assertEqual(result.path.name, "wall.glb")
+        self.assertEqual((result.rig, result.joints), (None, 0))
+        self.assertNotIn("skins", document)
+        primitive = document["meshes"][0]["primitives"][0]
+        attributes = primitive["attributes"]
+        self.assertEqual(sorted(attributes), ["NORMAL", "POSITION", "TEXCOORD_0"])
+        self.assertEqual(glb_accessor(glb, attributes["POSITION"]), [to_gltf(point) for point in SQUARE])
+        self.assertEqual(glb_accessor(glb, attributes["NORMAL"]), [to_gltf(vertex_normal(index)) for index in range(4)])
+        self.assertEqual(glb_accessor(glb, attributes["TEXCOORD_0"]), [(vertex_uv(index)[0], vertex_uv(index)[1] + 1) for index in range(4)])
+        self.assertEqual([item[0] for item in glb_accessor(glb, primitive["indices"])], [0, 2, 1, 0, 3, 2])
+        self.assertEqual(document["materials"][primitive["material"]]["name"], "Stone")
+        bounds = document["accessors"][attributes["POSITION"]]
+        self.assertEqual((bounds["min"], bounds["max"]), ([-1.0, 5.0, -1.0], [1.0, 5.0, 1.0]))
+
+    def test_bones_leave_every_vertex_where_the_model_has_it(self) -> None:
+        influences = [
+            ((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0)),
+            ((0.2, 0.2, 0.0, 0.0), (1, 0, 0, 0)),
+            ((0.25, 0.25, 0.5, 0.0), (1, 1, 0, 0)),
+            ((0.0, 0.0, 0.0, 0.0), (1, 0, 0, 0)),
+        ]
+        poses = {
+            "same_pose": rig_binds("Head", "Spine"),
+            "one_moved": {**rig_binds("Head", shift=4.0), **rig_binds("Spine")},
+            "all_moved": rig_binds("Head", "Spine", shift=40.0),
+        }
+        for label, binds in poses.items():
+            for variant in (0, 1):
+                with self.subTest(label, variant=variant):
+                    result, glb = self._export(
+                        f"glb_huesos_{label}_{variant}",
+                        [(2, b"body", skinned_model(binds, influences=influences)), (1, b"body", make_bod(rig_object(RIG_NODES, "body")))],
+                        variant=variant,
+                    )
+                    document, _binary = glb
+                    self.assertEqual(result.rig.name, "body")
+                    self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+                    attributes = document["meshes"][0]["primitives"][0]["attributes"]
+                    weights = glb_accessor(glb, attributes["WEIGHTS_0"])
+                    self._assert_points(weights, [(0.5, 0.5, 0, 0), (0.5, 0.5, 0, 0), (0.5, 0.5, 0, 0), (1, 0, 0, 0)], 6)
+                    # Todo el esqueleto va en la lista, también lo que no mueve vértices.
+                    self.assertEqual(len(document["skins"][0]["joints"]), result.joints)
+                    names = [document["nodes"][joint]["name"] for joint in document["skins"][0]["joints"]]
+                    joints = glb_accessor(glb, attributes["JOINTS_0"])
+                    self.assertEqual([names[joint] for joint in joints[0][:2]], ["Head", "Spine"])
+                    self.assertEqual(names[joints[3][0]], "Spine")
+
+    def test_the_skeleton_can_come_from_a_shared_character_package(self) -> None:
+        shared = self._segment("media/characters/hero_common", [(1, b"hero_base", make_bod(rig_object(RIG_NODES)))])
+        elsewhere = self._segment("media/world/props", [(1, b"aaa", make_bod(rig_object(RIG_NODES)))])
+        result, glb = self._export(
+            "media/items/armor", [(2, b"helmet", skinned_model(rig_binds("Head")))], others=(elsewhere, shared)
+        )
+        self.assertEqual((result.rig.name, result.rig.package), ("hero_base", "media/characters/hero_common."))
+        self._assert_points(glb_points(glb, "helmet_00"), [to_gltf(point) for point in SQUARE])
+
+    def test_a_model_whose_skeleton_is_nowhere_keeps_its_bones(self) -> None:
+        result, glb = self._export("glb_sin_esqueleto", [(2, b"body", skinned_model(rig_binds("Head", "Spine")))])
+        self.assertIsNone(result.rig)
+        self.assertEqual(result.joints, 2)
+        self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+
+    def test_an_object_hangs_each_static_piece_from_its_node(self) -> None:
+        result, glb = self._export(
+            "glb_objeto",
+            [
+                (1, b"statue", make_bod(sample_object())),
+                (2, b"statue", make_model([
+                    make_submesh(skinned=False, positions=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], indices=[0, 1, 2], material="Stone"),
+                    make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, bones=(("Arm", 1),), binds={"Arm": bind_of(IDENTITY)}),
+                ])),
+            ],
+        )
+        document, _binary = glb
+        self.assertEqual(result.scene.missing, ["elsewhere #0"])
+        names = [node["name"] for node in document["nodes"] if "mesh" in node]
+        self.assertEqual(sorted(names), ["statue_00", "statue_01"])
+        self._assert_points(glb_points(glb, "statue_01"), [to_gltf(point) for point in SQUARE])
+        # Arm es también un hueso, y el .2 lo tiene en el origen: la pieza va con él.
+        arm = next(node for node in document["nodes"] if node["name"] == "Arm")
+        self.assertEqual([document["nodes"][child]["name"] for child in arm["children"]], ["statue_00"])
+        self._assert_points(glb_points(glb, "statue_00"), [to_gltf(point) for point in ((1, 0, 0), (0, 1, 0), (0, 0, 1))])
+
+    def test_a_static_object_puts_the_mesh_in_the_node_itself(self) -> None:
+        _result, glb = self._export(
+            "glb_objeto_estatico",
+            [
+                (1, b"statue", make_bod(BodObject(
+                    "Object3D",
+                    Skeleton=sample_object().properties["Skeleton"],
+                    Visuals=[
+                        BodObject("StaticMeshVisual", MeshName="statue", MeshID=0, RefNode="Arm"),
+                        BodObject("StaticMeshVisual", MeshName="statue", MeshID=1, RefNode="Arm"),
+                    ],
+                ))),
+                (2, b"statue", make_model([
+                    make_submesh(skinned=False, positions=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], indices=[0, 1, 2]),
+                    make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+                ])),
+            ],
+        )
+        expected = [(10.0, 1.0, 5.0), (9.0, 0.0, 5.0), (10.0, 0.0, 6.0)]
+        self._assert_points(glb_points(glb, "Arm"), [to_gltf(point) for point in expected])
+        self._assert_points(glb_points(glb, "statue_01"), [to_gltf((10.0 - y, x, 5.0 + z)) for x, y, z in SQUARE])
+
+    def test_what_gltf_forbids_is_corrected(self) -> None:
+        data = bytearray(make_model([
+            make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+            make_submesh(skinned=False, positions=SQUARE, indices=[]),
+        ]))
+        geometry = struct.unpack_from("<I", data, 0)[0]
+        first = geometry + 8 + 2 * len(SQUARE_INDICES)
+        struct.pack_into("<f", data, first, float("nan"))
+        struct.pack_into("<3f", data, first + 12 * 4, 0.0, 0.0, 0.0)
+        struct.pack_into("<3f", data, first + 12 * 4 + 48, 0.0, 3.0, 4.0)
+        _result, glb = self._export("glb_raro", [(2, b"odd", bytes(data))])
+        document, _binary = glb
+        # Una submalla sin triángulos no puede ser una malla de glTF.
+        self.assertEqual(len(document["meshes"]), 1)
+        attributes = document["meshes"][0]["primitives"][0]["attributes"]
+        self.assertEqual(glb_accessor(glb, attributes["POSITION"])[0], (0.0, 5.0, -1.0))
+        for x, y, z in glb_accessor(glb, attributes["NORMAL"]):
+            self.assertAlmostEqual(math.sqrt(x * x + y * y + z * z), 1.0, places=6)
+
+    def test_more_than_255_joints_use_two_bytes(self) -> None:
+        nodes = [Node("Root", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
+        nodes += [Node(f"B{index}", 0, (float(index), 0.0, 0.0), (0.0, 0.0, 0.0)) for index in range(300)]
+        worlds = node_transforms(nodes)
+        submeshes = []
+        for start in (0, 150):
+            names = [f"B{index}" for index in range(start, start + 150)]
+            submeshes.append(make_submesh(
+                skinned=True, positions=SQUARE, indices=SQUARE_INDICES,
+                bones=tuple((name, start + index) for index, name in enumerate(names)),
+                binds={name: bind_of(worlds[name]) for name in names},
+                influences=[((1.0, 0.0, 0.0, 0.0), (149, 0, 0, 0))] * 4,
+            ))
+        _result, glb = self._export("glb_muchos", [(2, b"many", make_model(submeshes)), (1, b"many", make_bod(rig_object(nodes)))])
+        document, _binary = glb
+        self.assertEqual(len(document["skins"]), 1)
+        kinds = [document["accessors"][mesh["primitives"][0]["attributes"]["JOINTS_0"]]["componentType"] for mesh in document["meshes"]]
+        self.assertEqual(kinds, [5121, 5123])
+        self._assert_points(glb_points(glb, "many_01"), [to_gltf(point) for point in SQUARE])
+
+    def test_it_follows_the_policy_for_duplicates_and_leaves_no_partial_file(self) -> None:
+        segment = self._segment("glb_repetido", [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))])
+        entry = list_obp_members(segment)[0]
+        output = self._output("salida_glb_repetido")
+        first = export_glb(entry, [], output).path
+        self.assertEqual(export_glb(entry, [], output).path.name, "wall_1.glb")
+        self.assertEqual(export_glb(entry, [], output, policy="overwrite").path, first)
+        self.assertIsNone(export_glb(entry, [], output, policy="skip"))
+        with mock.patch("darkstractor.export_glb.os.replace", side_effect=OSError), self.assertRaises(OSError):
+            export_glb(entry, [], output)
+        self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["wall.glb", "wall_1.glb"])
 
 
 class SceneTests(LanguageMixin, unittest.TestCase):

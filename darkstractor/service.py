@@ -65,6 +65,7 @@ OBP_TYPE_INFO: dict[int, tuple[str, str]] = {
 #: Identificador de los tipos que no están en la tabla.
 UNKNOWN_TYPE = re.compile(r"type-(\d+)")
 
+OBJECT_TYPE = 1
 MODEL_TYPE = 2
 MATERIAL_TYPE = 5
 TEXTURE_TYPE = 6

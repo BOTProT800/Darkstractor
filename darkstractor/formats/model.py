@@ -60,7 +60,8 @@ mallas con huesos están en espacio de modelo, en la pose de bind; las
 estáticas, en el espacio de su nodo, que coloca el ``.o3d``.
 
 Los vértices se entregan tal cual, como bytes con su paso, para que el visor
-los pase sin copiarlos a ``glVertexPointer`` y compañía.
+los pase sin copiarlos a ``glVertexPointer`` y compañía. Los pesos y sus índices
+solo los usa la exportación a GLB.
 """
 
 from __future__ import annotations
@@ -68,6 +69,7 @@ from __future__ import annotations
 import array
 import math
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from ..errors import FormatError
@@ -133,6 +135,16 @@ class VertexArray:
         return values[component :: self.stride // 4]
 
 
+def finite(values: Iterable[float]) -> list[float] | array.array:
+    """Los mismos valores, con 0 en lugar de los que no son finitos.
+
+    Alguna UV de escenario trae un NaN, y los importadores no lo admiten.
+    """
+    if all(map(math.isfinite, values)):
+        return values
+    return [value if math.isfinite(value) else 0.0 for value in values]
+
+
 @dataclass(slots=True)
 class Submesh:
     vertex_count: int
@@ -148,6 +160,10 @@ class Submesh:
     positions: VertexArray
     normals: VertexArray
     uvs: VertexArray
+    #: Cuatro pesos por vértice, o ``None`` en las estáticas.
+    weights: VertexArray | None = None
+    #: Cuatro u8 por vértice: el hueso de cada peso, como posición en ``bones``.
+    joints: bytes = b""
 
     @property
     def material(self) -> str:
@@ -286,14 +302,20 @@ def parse_model(data: bytes) -> Model:
         if skinned:
             uv_start = reader.skip(_SKINNED_UV_STRIDE * vertices)
             main_start = reader.skip(_SKINNED_MAIN_STRIDE * vertices)
-            reader.skip((_SKINNED_WEIGHTS_STRIDE + _SKINNED_BONES_STRIDE) * vertices)
+            weights_start = reader.skip(_SKINNED_WEIGHTS_STRIDE * vertices)
+            joints_start = reader.skip(_SKINNED_BONES_STRIDE * vertices)
             main_end = main_start + _SKINNED_MAIN_STRIDE * vertices
+            weights = VertexArray(data[weights_start:joints_start], _SKINNED_WEIGHTS_STRIDE, 4)
+            joints = data[joints_start : joints_start + _SKINNED_BONES_STRIDE * vertices]
+            if joints and max(joints) >= len(palette):
+                raise FormatError(t("error.model_bone_range", index=position))
             positions = VertexArray(data[main_start + 4 : main_end], _SKINNED_MAIN_STRIDE, 3)
             normals = VertexArray(data[main_start + 20 : main_end], _SKINNED_MAIN_STRIDE, 3)
             uvs = VertexArray(
                 data[uv_start : uv_start + _SKINNED_UV_STRIDE * vertices], _SKINNED_UV_STRIDE, 2
             )
         else:
+            weights, joints = None, b""
             position_start = reader.skip(_STATIC_POSITION_STRIDE * vertices)
             attribute_start = reader.skip(_STATIC_ATTRIBUTE_STRIDE * vertices)
             reader.skip(_EXTRA_STRIDE * extras[position][0])
@@ -310,7 +332,7 @@ def parse_model(data: bytes) -> Model:
         submeshes.append(
             Submesh(
                 vertices, skinned, declared_bounds, materials, palette, indices,
-                positions, normals, uvs,
+                positions, normals, uvs, weights, joints,
             )
         )
     return Model(submeshes, bones)

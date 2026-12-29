@@ -244,6 +244,8 @@ MESSAGES: dict[str, str] = {
     "error.model_block": "El bloque de geometría {index} no concuerda con su cabecera",
     "error.model_index_width": "Índices de {width} bytes, no soportados",
     "error.model_index_range": "La submalla {index} tiene un índice fuera de sus vértices",
+    "error.model_bone_range": "La submalla {index} tiene un vértice atado a un hueso que no está en su paleta",
+    "error.model_bind": "El hueso {name} tiene una pose de bind que no se puede invertir",
     "error.model_truncated": "El modelo está truncado en 0x{offset:x}",
     "error.model_name": "Un nombre del modelo no empieza por su marca, en 0x{offset:x}",
     "error.object_without_meshes": (
