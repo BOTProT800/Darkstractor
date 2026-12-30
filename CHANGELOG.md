@@ -13,9 +13,39 @@ of the tree at commit `839467e`.
 
 ### Added
 
+- Export of `.2` models and `.o3d` objects to GLB (binary glTF 2.0), with the **Export GLB…**
+  button of the file list and of the 3D viewer, or with the new `glb` subcommand. Each file holds
+  the mesh with its normals and UVs, the skeleton with its weights, and the textures. The writer
+  is pure Python and adds no dependency.
+- The skeleton of a model is found by its bones, in its own package or in those under
+  `characters/`: 737 of the 738 models with bones have one that holds them all. At rest every
+  vertex stays within 0.11 game units of where the `.2` puts it, except in five models, where it
+  reaches 0.62.
+- An `.o3d` is exported as the viewer draws it, each static piece on its node, which the OBJ of a
+  `.2` cannot do.
+- The GLB carries the colour texture and the normal map of each material as PNG. Alpha cuts holes
+  only where it is a mask (hair, capes, cloth), and cloth, feathers and awnings are visible from
+  both sides, as their material says. Normal maps are turned from the Direct3D convention of the
+  game to the one of glTF.
+- A small window asks for the scale and the largest texture size before exporting, and remembers
+  them. On the command line they are `--scale` and `--texture-size`.
+- Several models can be exported at once: one that fails is reported in the log and does not stop
+  the rest, and a `.2` that its `.o3d` already carries whole is not exported twice.
 - Each release on GitHub now shows Darkstractor's license, which until now only the repository
   page did: the notes end with a License section that names the MIT License and links to its
   text, and `LICENSE.txt` is attached next to `Darkstractor.exe`.
+
+### Changed
+
+- The buttons above the file list are only as wide as their text, so the filter keeps its place in
+  the narrowest window now that there is one more.
+- When OpenGL is not available, the viewer suggests exporting the model to GLB instead of
+  extracting it to get its OBJ.
+
+### Fixed
+
+- After pressing **Cancel**, the status line keeps saying that the operation is being cancelled.
+  The progress text used to cover it at once.
 
 ## [0.6.0] - 2026-12-17
 

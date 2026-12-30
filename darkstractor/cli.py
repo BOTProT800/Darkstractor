@@ -7,13 +7,15 @@ import argparse
 import codecs
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .errors import DarkstractorError
-from .gui import DEFAULT_GAME
+from .export_glb import TEXTURE_MAX_SIDE, TEXTURE_SIDES, export_glbs
+from .gui import DEFAULT_GAME, MODEL_KINDS
 from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_language, t
-from .settings import load_settings
+from .models import Archive, Entry
+from .settings import load_settings, parse_scale
 from .service import (
     ensure_free_space,
     estimate_output_bytes,
@@ -87,6 +89,34 @@ def initial_language(argv: list[str] | None = None) -> str:
     return resolve_language(load_settings().get("language"))
 
 
+def scale_argument(text: str) -> float:
+    scale = parse_scale(text)
+    if scale is None:
+        raise argparse.ArgumentTypeError(t("cli.bad_scale"))
+    return scale
+
+
+def find_models(archives: list[Archive], archive: str | None, package: str, name: str) -> list[Entry]:
+    """Los ``.2`` y ``.o3d`` de los paquetes que coinciden con los filtros."""
+    found: list[Entry] = []
+    for container in archives:
+        if archive and container.name.casefold() != archive.casefold():
+            continue
+        for entry in container.entries:
+            if entry.kind != "upak-segment" or package.casefold() not in entry.name.casefold():
+                continue
+            try:
+                members = list_obp_members(entry)
+            except DarkstractorError:
+                continue
+            found.extend(
+                member
+                for member in members
+                if member.kind in MODEL_KINDS and name.casefold() in PurePosixPath(member.name).name.casefold()
+            )
+    return found
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="darkstractor", description=t("cli.description"))
     parser.add_argument("--version", action="version", version=__version__)
@@ -114,6 +144,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=t("cli.skip_space_help"),
     )
+
+    glb = subparsers.add_parser("glb", help=t("cli.glb_help"))
+    glb.add_argument("--game", type=Path, default=DEFAULT_GAME)
+    glb.add_argument("--output", type=Path, required=True)
+    glb.add_argument("--archive", help=t("cli.archive_help"))
+    glb.add_argument("--filter", required=True, help=t("cli.glb_filter_help"))
+    glb.add_argument("--inner-filter", default="", help=t("cli.glb_inner_help"))
+    glb.add_argument("--scale", type=scale_argument, default=1.0, help=t("cli.scale_help"))
+    glb.add_argument(
+        "--texture-size",
+        type=int,
+        choices=TEXTURE_SIDES,
+        default=TEXTURE_MAX_SIDE,
+        help=t("cli.side_help", side=TEXTURE_MAX_SIDE),
+    )
+    glb.add_argument("--overwrite", action="store_true")
 
     return parser
 
@@ -150,6 +196,24 @@ def main(argv: list[str] | None = None) -> int:
                         print(member_line(member.kind, member.size, member.name))
             if not found:
                 parser.error(t("cli.no_package"))
+            return 0
+
+        if args.command == "glb":
+            models = find_models(archives, args.archive, args.filter, args.inner_filter)
+            if not models:
+                parser.error(t("cli.no_models"))
+            batch = export_glbs(
+                models,
+                archives,
+                args.output,
+                policy="overwrite" if args.overwrite else "rename",
+                scale=args.scale,
+                max_side=args.texture_size,
+                log=print,
+            )
+            if batch.failed and not batch.written:
+                raise DarkstractorError(t("cli.glb_none", count=len(batch.failed)))
+            print(t("cli.done", count=len(batch.written)))
             return 0
 
         selected = []

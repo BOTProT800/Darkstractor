@@ -28,6 +28,7 @@ MESSAGES: dict[str, str] = {
     "gui.back": "← Back",
     "gui.open_package": "Open package",
     "gui.view": "View",
+    "gui.export_glb": "Export GLB…",
     "gui.filter": "Filter",
     "gui.split_internal": "Split internal resources (DDS, .2, BMAT, O3D…)",
     "gui.if_exists": "If it exists:",
@@ -55,10 +56,14 @@ MESSAGES: dict[str, str] = {
     "status.processing": "Processing {count:,} entries…",
     "status.cancelling": "Cancelling once the current block is done…",
     "status.cancelled": "Extraction cancelled",
+    "status.exporting": "Exporting to GLB…",
+    "status.export_progress": "{percent:.1f}%  •  {name}  ({number} of {total})",
+    "status.export_done": "Export finished",
+    "status.export_cancelled": "Export cancelled",
     "status.preview": "{name}: {label}, {width}x{height}",
     "status.preview_failed": "Could not open the preview",
     "status.model": "{name}: {parts} parts, {vertices:,} vertices, {triangles:,} triangles",
-    "status.gl_unavailable": "OpenGL is not available: extract the model to get its .obj",
+    "status.gl_unavailable": "OpenGL is not available: export the model to GLB to see it in another program",
     "status.error": "The operation ended with an error",
     # Diálogos.
     "dialog.select_viewable": "Select a single texture, model or object from the list.",
@@ -69,16 +74,23 @@ MESSAGES: dict[str, str] = {
     "dialog.gl_unavailable": (
         "OpenGL could not be started on this computer, so the model cannot be shown here.\n\n"
         "{error}\n\n"
-        "Extract it instead: next to every .2 an .obj is written, which opens in Blender "
-        "or any other 3D program."
+        "Export it to GLB instead: the file opens in Blender or any other 3D program."
     ),
     "dialog.select_package": "Select a single UPAK package to open it.",
     "dialog.no_table_title": "Package without an internal table",
     "dialog.no_table": "This segment has no Deathinitive table that can be split.\n\n{error}",
     "dialog.select_files": "Select one or more files from the list.",
+    "dialog.select_models": (
+        "Select one or more .2 models or .o3d objects.\n\n"
+        "They are inside the packages: open one and pick them there."
+    ),
     "dialog.confirm_title": "Confirm extraction",
     "dialog.confirm": "{count:,} entries will be processed ({size} packed).\n\nContinue?",
     "dialog.files_written": "{message}.\n\nFiles written: {count}",
+    "dialog.export_failed": (
+        "{message}.\n\n"
+        "Files written: {count}\nNot exported: {failed}. The log says why."
+    ),
     # Vista previa.
     "preview.title": "Preview",
     "preview.title_named": "Preview — {name}",
@@ -116,6 +128,19 @@ MESSAGES: dict[str, str] = {
     ),
     "viewer.missing": "{count} parts are in other packages and are not shown",
     "viewer.renderer": "OpenGL: {renderer}",
+    # Diálogo de exportación a GLB.
+    "export.title": "Export to GLB",
+    "export.count": "{count:,} models",
+    "export.output": "Output: {path}",
+    "export.scale": "Scale",
+    "export.scale_hint": (
+        "1 keeps the game's units, which other programs read as metres. With 0.03 Death is almost "
+        "2 m tall."
+    ),
+    "export.bad_scale": "The scale has to be a number greater than 0.",
+    "export.side": "Largest texture",
+    "export.side_hint": "A 2048 px texture takes about three seconds, and a 4096 px one more than ten.",
+    "export.start": "Export",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "model",
     "kind.lighting": "lighting",
@@ -142,6 +167,17 @@ MESSAGES: dict[str, str] = {
     "log.model_exported": "Model {name}: {submeshes} submeshes, {vertices:,} vertices, {triangles:,} triangles",
     "log.model_unreadable": "The model {name} was not converted to OBJ: {error}",
     "log.materials_unreadable": "The materials of the package could not be read: {error}",
+    "log.glb_exporting": "Exporting {name} to GLB",
+    "log.glb_rigged": (
+        "GLB {name}: skeleton of {rig} ({joints} nodes), {textured} of {materials} materials with "
+        "texture, {size}"
+    ),
+    "log.glb_static": "GLB {name}: {textured} of {materials} materials with texture, {size}",
+    "log.glb_loose_bones": "The skeleton of {name} was not found: its {count} bones come out without a hierarchy",
+    "log.glb_missing": "{name} uses {count} parts from other packages, which are not exported",
+    "log.glb_covered": "{name} is not exported again: the .o3d with its name already carries it whole",
+    "log.glb_failed": "{name} was not exported: {error}",
+    "log.glb_ignored": "{count} selected entries are neither models nor objects and are not exported",
     "log.extracted": "Extracted: {name}",
     "log.extracted_size": "Extracted: {name} ({size})",
     "log.extracted_stream": "Extracted {name}: {size}",
@@ -168,6 +204,7 @@ MESSAGES: dict[str, str] = {
     "error.chunk_size": "The chunk of {name} gave {got} bytes and declared {expected}",
     "error.read_cancelled": "Read cancelled",
     "error.extraction_cancelled": "Extraction cancelled",
+    "error.export_cancelled": "Export cancelled",
     "error.zgfx_incomplete": "Incomplete ZGFX: {written} bytes decompressed, {declared} expected",
     "error.bank_truncated": "The bank {name} is truncated",
     "error.mixed_obp": "Members of different OBP packages were mixed",
@@ -269,6 +306,14 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "extract only the internal members that contain this text",
     "cli.raw_help": "do not decompress the OBP segments",
     "cli.skip_space_help": "extract without checking the free space (the reserve is pessimistic)",
+    "cli.glb_help": "export models and objects to GLB, with their skeleton and textures",
+    "cli.glb_filter_help": "text contained in the package path",
+    "cli.glb_inner_help": "export only the .2 and .o3d whose name contains this text",
+    "cli.scale_help": "number the game's units are multiplied by (1 by default)",
+    "cli.side_help": "largest side of the textures, in pixels ({side} by default)",
+    "cli.bad_scale": "the scale has to be a number greater than 0",
+    "cli.no_models": "no .2 or .o3d matches the filters",
+    "cli.glb_none": "no model could be exported ({count} failed)",
     "cli.no_package": "no package matches the filters",
     "cli.no_entry": "no entry matches the filters",
     "cli.no_inner": "no internal resource matches --inner-filter",

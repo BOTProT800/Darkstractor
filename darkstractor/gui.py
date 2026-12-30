@@ -7,10 +7,13 @@ import os
 import queue
 import threading
 import tkinter as tk
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 
 from .errors import CancelledError, DarkstractorError
+from .export_dialog import ExportDialog
+from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs
 from .fonts import UiFonts
 from .formats import dds
 from .gl import GLUnavailable
@@ -48,6 +51,9 @@ VIEWABLE_KINDS = frozenset({"obp-dds", "obp-model", "obp-o3d"})
 #: Los que se abren en el visor 3D; el resto, en la vista previa de imágenes.
 MODEL_KINDS = frozenset({"obp-model", "obp-o3d"})
 
+#: Pasos de la barra de progreso por cada modelo que se exporta a GLB.
+EXPORT_STEPS = 1000
+
 
 class DarkstractorApp(tk.Tk):
     def __init__(self, language: str | None = None) -> None:
@@ -63,6 +69,10 @@ class DarkstractorApp(tk.Tk):
         self.progress_lock = threading.Lock()
         self.progress_done = 0
         self.progress_total = 0
+        #: Texto del progreso según lo que lleve hecho: clave y parámetros.
+        self.progress_text: Callable[[int], tuple[str, dict[str, object]]] = self._bytes_progress
+        #: Lo que dice el estado si se cancela la tarea en curso.
+        self.cancelled_key = "status.cancelled"
         self.archives: list[Archive] = []
         self.current_archive: Archive | None = None
         self.current_entries: list[Entry] = []
@@ -75,6 +85,8 @@ class DarkstractorApp(tk.Tk):
         self.preview_data: bytes | None = None
         self.model_window: ModelWindow | None = None
         self.model_thread: threading.Thread | None = None
+        #: Lo que enseña el visor 3D, para exportarlo desde allí.
+        self.model_entry: Entry | None = None
 
         saved = load_settings()
         # La CLI ya resolvió --lang antes de llegar aquí; sin ella manda lo
@@ -90,6 +102,8 @@ class DarkstractorApp(tk.Tk):
         #: etiqueta que se ve, que cambia con el idioma.
         self.collision_policy = resolve_collision(saved.get("collision"))
         self.collision_var = tk.StringVar()
+        self.glb_scale = float(saved.get("glb_scale", 1.0))
+        self.glb_texture_side = int(saved.get("glb_texture_side", TEXTURE_MAX_SIDE))
         self.language_var = tk.StringVar()
         self.status_var = tk.StringVar()
         self.summary_var = tk.StringVar()
@@ -228,12 +242,16 @@ class DarkstractorApp(tk.Tk):
         top_right.pack(fill="x", pady=(0, 8))
         self.files_label = ttk.Label(top_right, style="Section.TLabel")
         self.files_label.pack(side="left")
-        self.back_button = ttk.Button(top_right, command=self.back_from_package, state="disabled")
+        # Ancho mínimo menor que el del tema (11 caracteres): con los cuatro
+        # botones a ese ancho, en el tamaño mínimo no quedaba sitio para el filtro.
+        self.back_button = ttk.Button(top_right, command=self.back_from_package, state="disabled", width=-6)
         self.back_button.pack(side="left", padx=(12, 6))
-        self.explore_button = ttk.Button(top_right, command=self.explore_selected)
+        self.explore_button = ttk.Button(top_right, command=self.explore_selected, width=-6)
         self.explore_button.pack(side="left")
-        self.preview_button = ttk.Button(top_right, command=self.view_selected)
+        self.preview_button = ttk.Button(top_right, command=self.view_selected, width=-6)
         self.preview_button.pack(side="left", padx=(6, 0))
+        self.export_button = ttk.Button(top_right, command=self.export_selected, width=-6)
+        self.export_button.pack(side="left", padx=(6, 0))
         # La etiqueta y el campo van juntos, y dentro el campo se empaqueta el
         # último: si la fila no cabe, encoge el campo en lugar de desaparecer
         # la etiqueta, que es lo que pasaba en el ancho mínimo.
@@ -241,7 +259,8 @@ class DarkstractorApp(tk.Tk):
         filter_box.pack(side="right", padx=(12, 0))
         self.filter_label = ttk.Label(filter_box, background="#1a1e24", foreground="#9299a6")
         self.filter_label.pack(side="left", padx=(0, 6))
-        ttk.Entry(filter_box, textvariable=self.filter_var, width=30).pack(side="left", fill="x", expand=True)
+        self.filter_entry = ttk.Entry(filter_box, textvariable=self.filter_var, width=30)
+        self.filter_entry.pack(side="left", fill="x", expand=True)
 
         entry_frame = ttk.Frame(right, style="Panel.TFrame")
         entry_frame.pack(fill="both", expand=True)
@@ -333,6 +352,7 @@ class DarkstractorApp(tk.Tk):
         self.back_button.configure(text=t("gui.back"))
         self.explore_button.configure(text=t("gui.open_package"))
         self.preview_button.configure(text=t("gui.view"))
+        self.export_button.configure(text=t("gui.export_glb"))
         self.filter_label.configure(text=t("gui.filter"))
         for column, key in (
             ("#0", "gui.col_path"),
@@ -406,8 +426,11 @@ class DarkstractorApp(tk.Tk):
             self.extract_selected_button,
             self.extract_all_button,
             self.explore_button,
+            self.export_button,
         ):
             widget.configure(state=state)
+        if self.model_window is not None and self.model_window.winfo_exists():
+            self.model_window.set_export_enabled(not busy)
         self.back_button.configure(state="disabled" if busy or self.inner_parent is None else "normal")
         self.cancel_button.configure(state="normal" if busy else "disabled")
         if busy:
@@ -422,7 +445,16 @@ class DarkstractorApp(tk.Tk):
             self.progress_total = 0
             self.progress.configure(mode="indeterminate", value=0)
 
-    def _start_worker(self, target, success_key: str, on_done, *, total: int = 0) -> bool:
+    def _start_worker(
+        self,
+        target,
+        success_key: str,
+        on_done,
+        *,
+        total: int = 0,
+        progress_text: Callable[[int], tuple[str, dict[str, object]]] | None = None,
+        cancelled_key: str = "status.cancelled",
+    ) -> bool:
         """Arranca el hilo de trabajo; devuelve False si ya había uno vivo.
 
         ``success_key`` es la clave del mensaje de éxito, no el texto: se
@@ -431,6 +463,9 @@ class DarkstractorApp(tk.Tk):
         porque el resultado no basta para saberlo: una extracción que no
         escribe nada devuelve una lista vacía, igual que un análisis vacío, y
         tomarla por análisis borraba la lista de contenedores.
+
+        ``progress_text`` da el texto del progreso cuando ``total`` no son
+        bytes, y ``cancelled_key``, el del estado si la tarea se cancela.
 
         El estado del progreso se fija aquí, pasada la guarda, para que un
         arranque rechazado no pise el de la operación que sigue en curso.
@@ -441,6 +476,8 @@ class DarkstractorApp(tk.Tk):
         with self.progress_lock:
             self.progress_done = 0
         self.progress_total = total
+        self.progress_text = progress_text or self._bytes_progress
+        self.cancelled_key = cancelled_key
         self._set_busy(True)
 
         def run() -> None:
@@ -470,12 +507,13 @@ class DarkstractorApp(tk.Tk):
         with self.progress_lock:
             done = min(self.progress_done, self.progress_total)
         self.progress.configure(value=done)
-        self._set_status(
-            "status.progress",
-            percent=100 * done / self.progress_total,
-            done=human_size(done),
-            total=human_size(self.progress_total),
-        )
+        # Al cancelar, el estado se queda en «Cancelando…» hasta que el hilo pare.
+        if not self.cancel_event.is_set():
+            key, params = self.progress_text(done)
+            self._set_status(key, percent=100 * done / self.progress_total, **params)
+
+    def _bytes_progress(self, done: int) -> tuple[str, dict[str, object]]:
+        return "status.progress", {"done": human_size(done), "total": human_size(self.progress_total)}
 
     def _append_log(self, message: str) -> None:
         # Cada línea lleva la fuente del idioma en que se escribió, como
@@ -597,10 +635,8 @@ class DarkstractorApp(tk.Tk):
         """
         if self.model_thread and self.model_thread.is_alive():
             return
-        if self.model_window is None or not self.model_window.winfo_exists():
-            self.model_window = ModelWindow(self)
         try:
-            options = self.model_window.texture_options()
+            options = self._viewer().texture_options()
         except GLUnavailable as error:
             self._gl_unavailable(error)
             return
@@ -620,6 +656,13 @@ class DarkstractorApp(tk.Tk):
         self.model_thread = threading.Thread(target=run, daemon=True)
         self.model_thread.start()
 
+    def _viewer(self) -> ModelWindow:
+        """El visor 3D, que se crea la primera vez o si se destruyó."""
+        if self.model_window is None or not self.model_window.winfo_exists():
+            self.model_window = ModelWindow(self, on_export=self.export_viewed)
+            self.model_window.set_export_enabled(not (self.worker and self.worker.is_alive()))
+        return self.model_window
+
     def _gl_unavailable(self, error: GLUnavailable) -> None:
         # Sin contexto la ventana no sirve, y su HWND puede tener ya un formato
         # de píxel que no se puede cambiar: se descarta entera.
@@ -631,13 +674,12 @@ class DarkstractorApp(tk.Tk):
         messagebox.showwarning(t("viewer.title"), t("dialog.gl_unavailable", error=error))
 
     def _show_model(self, entry: Entry, scene: Scene, textures: TextureSet) -> None:
-        if self.model_window is None or not self.model_window.winfo_exists():
-            self.model_window = ModelWindow(self)
         try:
-            self.model_window.show(scene, textures)
+            self._viewer().show(scene, textures)
         except GLUnavailable as error:
             self._gl_unavailable(error)
             return
+        self.model_entry = entry
         self._set_status(
             "status.model",
             name=entry.name,
@@ -723,6 +765,8 @@ class DarkstractorApp(tk.Tk):
                 "auto_unpack": self.auto_unpack_var.get(),
                 "collision": self.collision_policy,
                 "language": get_language(),
+                "glb_scale": self.glb_scale,
+                "glb_texture_side": self.glb_texture_side,
             }
         )
         self.destroy()
@@ -771,6 +815,93 @@ class DarkstractorApp(tk.Tk):
         ):
             self._set_status("status.processing", count=len(entries))
 
+    def export_selected(self) -> None:
+        """Exporta a GLB los modelos y objetos elegidos en la lista."""
+        selected = [self.visible_entries[int(item)] for item in self.entry_tree.selection()]
+        models = [entry for entry in selected if entry.kind in MODEL_KINDS]
+        if not models:
+            messagebox.showinfo("Darkstractor", t("dialog.select_models"))
+            return
+        self._ask_export(models, self, ignored=len(selected) - len(models))
+
+    def export_viewed(self) -> None:
+        """Exporta a GLB lo que enseña el visor 3D."""
+        if self.model_entry is not None and self.model_window is not None:
+            self._ask_export([self.model_entry], self.model_window)
+
+    def _ask_export(self, entries: list[Entry], parent: tk.Misc, *, ignored: int = 0) -> None:
+        def accepted(scale: float, side: int) -> None:
+            self.glb_scale, self.glb_texture_side = scale, side
+            if ignored:
+                self._append_log(t("log.glb_ignored", count=ignored))
+            self._export(entries)
+
+        ExportDialog(
+            parent,
+            what=entries[0].name if len(entries) == 1 else t("export.count", count=len(entries)),
+            output=Path(self.output_var.get()).expanduser(),
+            scale=self.glb_scale,
+            side=self.glb_texture_side,
+            on_accept=accepted,
+        )
+
+    def _export(self, entries: list[Entry]) -> None:
+        output = Path(self.output_var.get()).expanduser()
+        archives = list(self.archives)
+        policy, scale, side = self._collision_policy(), self.glb_scale, self.glb_texture_side
+
+        def progress(position: int, fraction: float) -> None:
+            """Corre en el hilo de trabajo: solo apunta por dónde va."""
+            with self.progress_lock:
+                self.progress_done = round(EXPORT_STEPS * (position + fraction))
+
+        def describe(done: int) -> tuple[str, dict[str, object]]:
+            position = min(done // EXPORT_STEPS, len(entries) - 1)
+            name = PurePosixPath(entries[position].name).name
+            return "status.export_progress", {"name": name, "number": position + 1, "total": len(entries)}
+
+        def task() -> GlbBatch:
+            batch = export_glbs(
+                entries,
+                archives,
+                output,
+                policy=policy,
+                scale=scale,
+                max_side=side,
+                cancel=self.cancel_event,
+                progress=progress,
+                log=self._log,
+            )
+            if len(entries) == 1 and batch.failed:
+                # Con un solo modelo su motivo es el resultado: va al diálogo.
+                raise batch.failed[0][1]
+            return batch
+
+        if self._start_worker(
+            task,
+            "status.export_done",
+            self._export_finished,
+            total=EXPORT_STEPS * len(entries),
+            progress_text=describe,
+            cancelled_key="status.export_cancelled",
+        ):
+            self._set_status("status.exporting")
+
+    def _export_finished(self, batch: GlbBatch, success_key: str) -> None:
+        if not batch.failed:
+            self._extraction_finished(batch.written, success_key)
+            return
+        self._append_log(t("log.files_written", count=len(batch.written)))
+        messagebox.showwarning(
+            "Darkstractor",
+            t(
+                "dialog.export_failed",
+                message=t(success_key),
+                count=len(batch.written),
+                failed=len(batch.failed),
+            ),
+        )
+
     def cancel(self) -> None:
         self.cancel_event.set()
         self._set_status("status.cancelling")
@@ -816,9 +947,8 @@ class DarkstractorApp(tk.Tk):
                     on_done(result, success_key)
                 elif kind == "cancelled":
                     self._set_busy(False)
-                    # El hilo de trabajo solo cancela extracciones: el estado
-                    # usa su clave para poder repintarse en otro idioma.
-                    self._set_status("status.cancelled")
+                    # El estado usa una clave para poder repintarse en otro idioma.
+                    self._set_status(self.cancelled_key)
                     self._append_log(str(payload))
                 elif kind == "error":
                     self._set_busy(False)

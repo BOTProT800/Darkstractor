@@ -31,6 +31,10 @@ out into the output folder you pick, and the game files are left exactly as they
   is read; the `.2` files under `maps/` use other variants and are not.
 - Converts every extracted `.2` model to Wavefront OBJ, with a `.mtl` that points to the colour
   texture of each material, so it opens in Blender or any other 3D tool.
+- Exports `.2` models and `.o3d` objects to GLB (binary glTF 2.0) when asked to: one file with
+  the mesh, its skeleton and weights, and the colour textures and normal maps inside. The
+  skeleton is found by itself, even when it lives in another package, and an `.o3d` comes out
+  assembled, each static piece on its node.
 - Shows `.2` models and `.o3d` objects in a 3D viewer inside the interface, drawn with OpenGL
   through `ctypes`: rotate, pan and zoom with the mouse, solid or wireframe, and every part can
   be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node,
@@ -74,6 +78,12 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
    shows its triangles, **Hide textures** leaves it in plain grey, and each part on the right
    can be ticked off to hide it.
 6. Choose the output folder and press **Extract selection**.
+7. To take a character, a weapon or an object to Blender with its skeleton and textures, select
+   its `.o3d` or its `.2` — several at once if you like — and press **Export GLB…**, in the list
+   or in the 3D viewer. A small window asks for the scale and the largest texture size, and both
+   are remembered. The progress bar advances with the textures, and **Cancel** stops the export
+   without leaving a half-written file. In Blender: **File > Import > glTF 2.0**, and
+   **Material Preview** to see the textures.
 
 The **Split internal resources** option extracts each member under its own name. Turning it off
 keeps the secondary segments as `.obp`.
@@ -111,8 +121,19 @@ Extract only one specific internal resource:
 python -m darkstractor extract --output .\extraccion --archive media.upak --filter ui_buttons_pc --inner-filter button_caps.dds
 ```
 
-Use `--raw` to keep UPAK segments as `.obp`, and `--overwrite` to overwrite existing files. By
-default, duplicates get a numeric suffix.
+Export the models and objects of a package to GLB, or only those whose name contains a text:
+
+```powershell
+python -m darkstractor glb --output .\models --filter characters/belial --inner-filter belial.o3d
+```
+
+`--filter` is looked for in the path of the package and is required; `--inner-filter`, in the name
+of the `.2` or the `.o3d`. `--scale 0.03` multiplies the game's units by 0.03, and
+`--texture-size` (512, 1024, 2048 or 4096) is the largest side of the textures, 2048 by default.
+A model that fails is reported and the rest go on.
+
+Use `--raw` to keep UPAK segments as `.obp`, and `--overwrite` to overwrite existing files, also
+with `glb`. By default, duplicates get a numeric suffix.
 
 Help, messages and errors in Spanish:
 
@@ -140,11 +161,16 @@ python -m darkstractor --lang zh-Hans --help
 - `scripts.obsp`, `worlds.bin`, `worldnodes32.bin`, `worldnodes64.bin` → exact copies; each one
   is listed as its own container, under its real name.
 
+An export to GLB is not part of the extraction: it writes `<name>.glb` in the folder the resource
+would be extracted to, and nothing else. A `.2` and the `.o3d` with its name usually hold the same
+model; when both are exported together and the `.o3d` draws the whole `.2`, only the `.o3d` comes
+out.
+
 ## Known limitations
 
 - The 3D viewer needs OpenGL, which every Windows has: with a graphics driver it uses the card,
   and without one Microsoft's software renderer, which is slow on large scenery. If no context
-  can be created at all, the viewer says so and suggests extracting the model to get its OBJ.
+  can be created at all, the viewer says so and suggests exporting the model to GLB instead.
   It shows the rest pose, without animations, and an `.o3d` only draws the meshes that live in
   its own package: the rest are counted under the view.
 - The viewer only uses the colour texture: no normal, specular or emissive maps, no blending
@@ -153,15 +179,31 @@ python -m darkstractor --lang zh-Hans --help
   has no S3TC, the textures are decoded in Python at up to 512 px, as in the preview. The first
   model whose material or texture lives in another package builds a name index of the whole
   installation, which takes a second or two.
-- Models come out as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so bones,
-  weights and animations are not carried over, and there is no FBX or GLB export. Static meshes
-  are written in the space of the node they hang from, as the `.2` stores them: a model made of
-  several pieces that its `.o3d` moves into place — gibs, about a quarter of the scenery — comes
-  out with those pieces stacked at the origin. Characters, weapons and most objects are not
-  affected.
+- The extraction writes models as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so
+  bones and weights are not carried over. Static meshes are written in the space of the node they
+  hang from, as the `.2` stores them: a model made of several pieces that its `.o3d` moves into
+  place — gibs, about a quarter of the scenery — comes out with those pieces stacked at the
+  origin. Characters, weapons and most objects are not affected, and neither is the GLB of the
+  `.o3d`, which places every piece.
+- GLB files carry no animations yet, and there is no FBX export. They take the colour texture and
+  the normal map of each material, but not its shine, its glowing parts or its effects, so ghosts
+  and fire come out solid, as in the viewer.
+- GLB files keep the game's units unless told otherwise, and glTF reads them as metres: Death
+  comes out more than 60 m tall. A scale of 0.03 leaves him at almost 2 m.
+- Exporting to GLB takes its time, because the textures are decoded in Python: about three
+  seconds for one of 2048 px. A character has a handful; some pieces of scenery, more than a
+  hundred, so a smaller texture size helps there.
+- Some characters come in several files: Absolom's torso, for instance, is in `absolom_body.o3d`
+  and not in `absolom.o3d`. An `.o3d` only exports the meshes that live in its own package, as in
+  the viewer; if there is none, it cannot be exported.
+- The skeleton of a model is chosen by its bones, because no file says which one it is: the one
+  that has them all and agrees best with their pose. In the whole game a single model with bones
+  (`visual_armleg.2`) has none, and its bones come out without a hierarchy. Most weapons are
+  modelled at the origin and not in Death's hand, so they carry only their own bones.
 - The `.mtl` names the colour texture as a `.dds` file in the same folder. It is found there when
   the texture lives in the same package as the model and that package was extracted too;
-  otherwise extract the texture by name. The `.2` files under `maps/` are not converted.
+  otherwise extract the texture by name. The `.2` files under `maps/` are not converted, neither
+  to OBJ nor to GLB.
 - `.wem` files stay in the original Wwise format. To interpret them by event or to play dynamic
   music, wwiser and vgmstream are recommended.
 - The preview draws DDS textures only, and never above 2048 px on a side: larger textures (the

@@ -25,8 +25,11 @@ que se calcularía del ``.o3d`` no es siempre la misma (ver `rigs.py`).
 
 Medido sobre los 738 modelos con huesos de ``media/``: en reposo cada vértice
 queda a menos de 0,11 unidades de donde lo pone el ``.2``, salvo en cinco
-modelos, donde llega a 0,62. Las unidades son las del juego, sin convertir a
-metros, que es lo que supone glTF.
+modelos, donde llega a 0,62.
+
+Las unidades son las del juego, que nadie dice cuánto miden; glTF las lee como
+metros. ``scale`` las multiplica en los vértices y en los huesos, no en un nodo
+raíz, que en un esqueleto da problemas en muchos programas.
 
 Las texturas van dentro del GLB como PNG, porque glTF no admite DDS. De cada
 material salen la de color y el mapa de normales; ni el brillo, que glTF modela
@@ -51,13 +54,13 @@ import array
 import functools
 import math
 import os
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from threading import Event
 
 from . import __version__
-from .errors import CancelledError, FormatError
+from .errors import CancelledError, DarkstractorError, FormatError
 from .formats import dds
 from .formats.glb import F32, INDICES, U8, U16, U32, VERTICES, GlbWriter
 from .formats.model import Bone, VertexArray, finite
@@ -66,7 +69,7 @@ from .i18n import t
 from .models import Archive, Entry
 from .rigs import Joint, Rig, bind_inverse, build_skeleton, find_rig
 from .scene import Scene, ScenePart, load_scene
-from .service import destination_for
+from .service import destination_for, ensure_free_space, human_size
 from .textures import CUTOUT_THRESHOLD, SceneTextures, find_textures
 
 #: El eje del juego del que sale cada eje de glTF, y su signo.
@@ -80,9 +83,18 @@ _SAME_BIND = 1e-3
 #: Lado máximo de una textura exportada. Decodificar una de 2048 px lleva unos
 #: tres segundos; una de 4096, más de diez.
 TEXTURE_MAX_SIDE = 2048
+#: Los que se ofrecen; el juego no pasa del último.
+TEXTURE_SIDES = (512, 1024, 2048, 4096)
+#: Parte del trabajo de un modelo que se da por hecha antes de sus texturas.
+_LOADED = 0.05
 #: Compresión de los PNG: por encima de 6 tardan más y no ocupan menos.
 _PNG_COMPRESSION = 6
 _INVERTED = bytes(range(255, -1, -1))
+
+
+#: Recibe cuánto lleva hecho un modelo, de 0 a 1.
+Progress = Callable[[float], None]
+Log = Callable[[str], None]
 
 
 @dataclass(slots=True)
@@ -98,8 +110,17 @@ class GlbResult:
     textured: int
 
 
-def _vector(values: Sequence[float]) -> list[float]:
-    return [values[axis] * sign for axis, sign in _AXES]
+@dataclass(slots=True)
+class GlbBatch:
+    """Lo que dejó una tanda de modelos."""
+
+    written: list[Path] = field(default_factory=list)
+    #: Los que no se pudieron exportar, con su motivo.
+    failed: list[tuple[Entry, DarkstractorError]] = field(default_factory=list)
+
+
+def _vector(values: Sequence[float], scale: float = 1.0) -> list[float]:
+    return [values[axis] * sign * scale for axis, sign in _AXES]
 
 
 def _quaternion(values: Sequence[float]) -> list[float]:
@@ -107,22 +128,23 @@ def _quaternion(values: Sequence[float]) -> list[float]:
     return [*_vector(values), values[3]]
 
 
-def _bind_matrix(matrix: Matrix) -> list[float]:
+def _bind_matrix(matrix: Matrix, scale: float) -> list[float]:
     """Una matriz del juego con los ejes de glTF, en sus 16 valores por columnas."""
     values: list[float] = []
     for column, column_sign in _AXES:
         values += [matrix[row][column] * row_sign * column_sign for row, row_sign in _AXES]
         values.append(0.0)
     # glTF exige que la última fila sea 0, 0, 0, 1 exactos.
-    return [*values, *_vector([matrix[row][3] for row in range(3)]), 1.0]
+    return [*values, *_vector([matrix[row][3] for row in range(3)], scale), 1.0]
 
 
-def _columns(values: VertexArray, count: int) -> list[array.array]:
+def _columns(values: VertexArray, count: int, scale: float = 1.0) -> list[array.array]:
     """Las tres coordenadas de un flujo de vectores, ya en los ejes de glTF."""
     found = []
     for axis, sign in _AXES:
         column = finite(values.column(axis)[:count])
-        found.append(array.array("f", column if sign > 0 else [-value for value in column]))
+        factor = sign * scale
+        found.append(array.array("f", column if factor == 1.0 else [value * factor for value in column]))
     return found
 
 
@@ -237,7 +259,12 @@ class _Materials:
     """Los materiales del GLB: cada uno se crea, con sus texturas, al pedirlo."""
 
     def __init__(
-        self, writer: GlbWriter, found: SceneTextures | None, max_side: int, cancel: Event | None
+        self,
+        writer: GlbWriter,
+        found: SceneTextures | None,
+        max_side: int,
+        cancel: Event | None,
+        progress: Progress | None,
     ) -> None:
         self._writer = writer
         self._found = found
@@ -247,6 +274,23 @@ class _Materials:
         #: Textura de glTF de cada imagen y uso, y si recorta; ``None`` si no se pudo leer.
         self._textures: dict[tuple[str, str], tuple[int, bool] | None] = {}
         self.textured = 0
+        self._progress = progress
+        self._done = 0
+        #: Píxeles que hay que decodificar, que es en lo que se va el tiempo.
+        self._total = sum(map(self._pixels, self._uses())) if progress and found else 0
+
+    def _uses(self) -> set[tuple[str, str]]:
+        looks = self._found.materials.values()
+        colours = {(look.colour, "cutout" if look.cutout else "colour") for look in looks}
+        return {use for use in colours | {(look.normal, "normal") for look in looks} if use[0] in self._found.files}
+
+    def _pixels(self, use: tuple[str, str]) -> int:
+        data = self._found.files[use[0]]
+        try:
+            _offset, _level, width, height = dds.select_level(dds.parse_header(data), self._max_side, len(data))
+        except FormatError:
+            return 0
+        return width * height
 
     def __len__(self) -> int:
         return len(self._indices)
@@ -282,11 +326,14 @@ class _Materials:
         key = (name, use)
         if key not in self._textures:
             if self._cancel and self._cancel.is_set():
-                raise CancelledError(t("error.extraction_cancelled"))
+                raise CancelledError(t("error.export_cancelled"))
             try:
                 self._textures[key] = self._embed(name, use)
             except FormatError:
                 self._textures[key] = None
+            if self._progress and self._total:
+                self._done += self._pixels(key)
+                self._progress(_LOADED + (1.0 - _LOADED) * self._done / self._total)
         return self._textures[key]
 
     def _embed(self, name: str, use: str) -> tuple[int, bool]:
@@ -299,7 +346,9 @@ class _Materials:
         return self._writer.add_texture(png, name), cut
 
 
-def _mesh(writer: GlbWriter, part: ScenePart, materials: _Materials, attributes: dict[str, int]) -> int | None:
+def _mesh(
+    writer: GlbWriter, part: ScenePart, materials: _Materials, attributes: dict[str, int], scale: float
+) -> int | None:
     """Añade la malla de una pieza; ``None`` si no tiene ningún triángulo."""
     submesh = part.submesh
     count = submesh.vertex_count
@@ -326,7 +375,7 @@ def _mesh(writer: GlbWriter, part: ScenePart, materials: _Materials, attributes:
         primitives.append(primitive)
     if not primitives:
         return None
-    positions = _columns(submesh.positions, count)
+    positions = _columns(submesh.positions, count, scale)
     attributes["POSITION"] = writer.add_accessor(
         _interleave(positions), F32, "VEC3", count, target=VERTICES,
         bounds=([min(column) for column in positions], [max(column) for column in positions]),
@@ -345,8 +394,10 @@ def build_glb(
     joints: Sequence[Joint],
     textures: SceneTextures | None = None,
     *,
+    scale: float = 1.0,
     max_side: int = TEXTURE_MAX_SIDE,
     cancel: Event | None = None,
+    progress: Progress | None = None,
 ) -> tuple[GlbWriter, int, int]:
     """Monta el GLB de una escena con el esqueleto de `build_skeleton`.
 
@@ -361,7 +412,7 @@ def build_glb(
     for joint in joints:
         item: dict[str, object] = {
             "name": joint.name,
-            "translation": _vector(joint.translation),
+            "translation": _vector(joint.translation, scale),
             "rotation": _quaternion(joint.rotation),
         }
         if joint.scale != (1.0, 1.0, 1.0):
@@ -370,16 +421,16 @@ def build_glb(
         created.append(writer.add_node(item, root if joint.parent < 0 else created[joint.parent]))
         joint_nodes.setdefault(joint.name, created[-1])
 
-    placed = _object_nodes(writer, scene, joint_nodes, root)
+    placed = _object_nodes(writer, scene, joint_nodes, root, scale)
     skins: list[_Skin] = []
     skinned: list[tuple[dict, _Skin]] = []
-    materials = _Materials(writer, textures, max_side, cancel)
+    materials = _Materials(writer, textures, max_side, cancel, progress)
     busy: set[int] = set(created)
     for part in scene.parts:
         if cancel and cancel.is_set():
-            raise CancelledError(t("error.extraction_cancelled"))
+            raise CancelledError(t("error.export_cancelled"))
         attributes: dict[str, int] = {}
-        mesh = _mesh(writer, part, materials, attributes)
+        mesh = _mesh(writer, part, materials, attributes, scale)
         if mesh is None:
             continue
         if part.submesh.skinned and part.bones:
@@ -405,13 +456,15 @@ def build_glb(
             writer.node(place)["mesh"] = mesh
             busy.add(place)
 
-    indices_of = {id(skin): _write_skin(writer, skin, joints, joint_nodes, root) for skin in skins}
+    indices_of = {id(skin): _write_skin(writer, skin, joints, joint_nodes, root, scale) for skin in skins}
     for node, skin in skinned:
         node["skin"] = indices_of[id(skin)]
     return writer, len(materials), materials.textured
 
 
-def _object_nodes(writer: GlbWriter, scene: Scene, joint_nodes: dict[str, int], root: int) -> dict[str, int]:
+def _object_nodes(
+    writer: GlbWriter, scene: Scene, joint_nodes: dict[str, int], root: int, scale: float
+) -> dict[str, int]:
     """Los nodos del ``.o3d`` que colocan piezas estáticas, con los de encima.
 
     Los que ya están en el esqueleto se aprovechan, para que la pieza siga a su
@@ -433,7 +486,7 @@ def _object_nodes(writer: GlbWriter, scene: Scene, joint_nodes: dict[str, int], 
             index = writer.add_node(
                 {
                     "name": node.name,
-                    "translation": _vector(node.position),
+                    "translation": _vector(node.position, scale),
                     "rotation": _quaternion(node_quaternion(node)),
                 },
                 created.get(node.parent, root),
@@ -444,7 +497,12 @@ def _object_nodes(writer: GlbWriter, scene: Scene, joint_nodes: dict[str, int], 
 
 
 def _write_skin(
-    writer: GlbWriter, skin: _Skin, joints: Sequence[Joint], joint_nodes: dict[str, int], root: int
+    writer: GlbWriter,
+    skin: _Skin,
+    joints: Sequence[Joint],
+    joint_nodes: dict[str, int],
+    root: int,
+    scale: float,
 ) -> int:
     """Escribe un esqueleto con todos los nodos, también los que no mueven vértices.
 
@@ -455,7 +513,7 @@ def _write_skin(
     for joint in joints:
         if joint.name not in binds:
             binds[joint.name] = invert(joint.world)
-    values = array.array("f", [value for matrix in binds.values() for value in _bind_matrix(matrix)])
+    values = array.array("f", [value for matrix in binds.values() for value in _bind_matrix(matrix, scale)])
     return writer.add(
         "skins",
         {
@@ -480,27 +538,40 @@ def scene_rig(
     return find_rig(entry, bones, archives, cancel=cancel)
 
 
+def glb_name(entry: Entry) -> str:
+    """Ruta del GLB dentro de la carpeta de salida: la del recurso, con otra extensión."""
+    return str(PurePosixPath(entry.name).with_suffix(".glb"))
+
+
 def export_glb(
     entry: Entry,
     archives: Sequence[Archive],
     output: Path,
     *,
     policy: str = "rename",
+    scale: float = 1.0,
     max_side: int = TEXTURE_MAX_SIDE,
     cancel: Event | None = None,
+    progress: Progress | None = None,
 ) -> GlbResult | None:
     """Escribe el GLB de un ``.2`` o un ``.o3d``; ``None`` si ya existe y se salta.
 
-    ``max_side`` es el lado máximo de sus texturas, en píxeles.
+    ``scale`` multiplica las unidades del juego y ``max_side`` es el lado
+    máximo de sus texturas, en píxeles.
     """
-    destination = destination_for(output, str(PurePosixPath(entry.name).with_suffix(".glb")), policy)
+    destination = destination_for(output, glb_name(entry), policy)
     if destination is None:
         return None
     scene = load_scene(entry, cancel=cancel)
     rig = scene_rig(scene, entry, archives, cancel=cancel)
     joints = build_skeleton(scene_bones(scene), rig)
     textures = find_textures(scene, entry, list(archives), normals=True, cancel=cancel)
-    writer, materials, textured = build_glb(scene, joints, textures, max_side=max_side, cancel=cancel)
+    if progress:
+        progress(_LOADED)
+    writer, materials, textured = build_glb(
+        scene, joints, textures, scale=scale, max_side=max_side, cancel=cancel, progress=progress
+    )
+    ensure_free_space(output, writer.binary_size)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".partial")
     try:
@@ -513,3 +584,87 @@ def export_glb(
         temporary.unlink(missing_ok=True)
         raise
     return GlbResult(destination, scene, rig, len(joints), materials, textured)
+
+
+def export_glbs(
+    entries: Sequence[Entry],
+    archives: Sequence[Archive],
+    output: Path,
+    *,
+    policy: str = "rename",
+    scale: float = 1.0,
+    max_side: int = TEXTURE_MAX_SIDE,
+    cancel: Event | None = None,
+    progress: Callable[[int, float], None] | None = None,
+    log: Log | None = None,
+) -> GlbBatch:
+    """Exporta varios modelos; el que falla se anota y no detiene a los demás.
+
+    ``progress`` recibe la posición del modelo en curso y cuánto lleva hecho.
+
+    Casi todos los ``.2`` tienen un ``.o3d`` con su mismo nombre que los dibuja
+    enteros (4 190 de 4 224), así que exportar un paquete daría cada modelo dos
+    veces: si el ``.o3d`` ya salió en la tanda, el ``.2`` se omite. Cuando el
+    ``.o3d`` deja algo fuera salen los dos, y el segundo se renombra siempre,
+    sea cual sea la política, para no pisar al primero.
+    """
+    log = log or (lambda _message: None)
+    batch = GlbBatch()
+    #: Paquete y nombre de los `.2` que ya van enteros en un `.o3d` de la tanda.
+    covered: set[tuple[object, str]] = set()
+    for position, entry in enumerate(entries):
+        if cancel and cancel.is_set():
+            raise CancelledError(t("error.export_cancelled"))
+        name = PurePosixPath(entry.name).name
+        identity = (entry.metadata.get("obp_outer_name"), PurePosixPath(name).stem.casefold())
+        if entry.kind == "obp-model" and identity in covered:
+            log(t("log.glb_covered", name=name))
+            if progress:
+                progress(position, 1.0)
+            continue
+        log(t("log.glb_exporting", name=entry.name))
+        try:
+            taken = destination_for(output, glb_name(entry), "overwrite") in batch.written
+            result = export_glb(
+                entry,
+                archives,
+                output,
+                policy="rename" if taken else policy,
+                scale=scale,
+                max_side=max_side,
+                cancel=cancel,
+                progress=functools.partial(progress, position) if progress else None,
+            )
+        except CancelledError:
+            raise
+        except DarkstractorError as error:
+            batch.failed.append((entry, error))
+            log(t("log.glb_failed", name=name, error=error))
+            continue
+        if progress:
+            progress(position, 1.0)
+        if result is None:
+            log(t("log.skipped_exists", name=glb_name(entry)))
+            continue
+        batch.written.append(result.path)
+        if identity[1] in result.scene.whole:
+            covered.add(identity)
+        _log_result(name, result, log)
+    return batch
+
+
+def _log_result(name: str, result: GlbResult, log: Log) -> None:
+    facts = {
+        "name": result.path.name,
+        "textured": result.textured,
+        "materials": result.materials,
+        "size": human_size(result.path.stat().st_size),
+    }
+    if result.rig is not None:
+        log(t("log.glb_rigged", rig=result.rig.name, joints=result.joints, **facts))
+    else:
+        log(t("log.glb_static", **facts))
+    if result.joints and result.rig is None:
+        log(t("log.glb_loose_bones", name=name, count=result.joints))
+    if result.scene.missing:
+        log(t("log.glb_missing", name=name, count=len(result.scene.missing)))

@@ -47,6 +47,11 @@ class GlbWriter:
         self._chunks: list[bytes] = []
         self._size = 0
 
+    @property
+    def binary_size(self) -> int:
+        """Bytes de los datos: casi todo lo que ocupará el archivo."""
+        return self._size
+
     def add(self, kind: str, item: dict) -> int:
         """Añade un elemento a una de las listas de glTF y devuelve su índice."""
         self._lists[kind].append(item)

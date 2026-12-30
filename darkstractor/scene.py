@@ -29,6 +29,7 @@ from .formats.object3d import (
     Matrix,
     Node,
     column_major,
+    lower_detail,
     node_transforms,
     skeleton_nodes,
     transform_point,
@@ -68,6 +69,9 @@ class Scene:
     missing: list[str] = field(default_factory=list)
     #: Árbol de nodos del `.o3d`; vacío en un `.2` suelto.
     nodes: list[Node] = field(default_factory=list)
+    #: Los `.2`, por su nombre en minúsculas, que el `.o3d` dibuja enteros:
+    #: todas sus submallas, sin contar las de menos detalle ni las vacías.
+    whole: frozenset[str] = frozenset()
 
     @property
     def vertex_count(self) -> int:
@@ -172,4 +176,11 @@ def load_scene(entry: Entry, *, cancel: Event | None = None) -> Scene:
         )
     if not parts:
         raise DarkstractorError(t("error.object_without_meshes", name=name, count=len(missing)))
-    return Scene(name, parts, missing, nodes)
+    drawn = {(visual.mesh_name.casefold(), visual.mesh_id) for visual in wanted} | lower_detail(document.root)
+    whole = frozenset(
+        key
+        for key, index in by_name.items()
+        if index in models
+        and all((key, number) in drawn or not part.vertex_count for number, part in enumerate(models[index].submeshes))
+    )
+    return Scene(name, parts, missing, nodes, whole)

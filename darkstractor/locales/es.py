@@ -24,6 +24,7 @@ MESSAGES: dict[str, str] = {
     "gui.back": "← Volver",
     "gui.open_package": "Abrir paquete",
     "gui.view": "Ver",
+    "gui.export_glb": "Exportar GLB…",
     "gui.filter": "Filtrar",
     "gui.split_internal": "Separar recursos internos (DDS, .2, BMAT, O3D…)",
     "gui.if_exists": "Si existe:",
@@ -51,10 +52,14 @@ MESSAGES: dict[str, str] = {
     "status.processing": "Procesando {count:,} entradas…",
     "status.cancelling": "Cancelando al terminar el bloque actual…",
     "status.cancelled": "Extracción cancelada",
+    "status.exporting": "Exportando a GLB…",
+    "status.export_progress": "{percent:.1f}%  •  {name}  ({number} de {total})",
+    "status.export_done": "Exportación terminada",
+    "status.export_cancelled": "Exportación cancelada",
     "status.preview": "{name}: {label}, {width}x{height}",
     "status.preview_failed": "No se pudo abrir la vista previa",
     "status.model": "{name}: {parts} piezas, {vertices:,} vértices, {triangles:,} triángulos",
-    "status.gl_unavailable": "OpenGL no está disponible: extrae el modelo para tener su .obj",
+    "status.gl_unavailable": "OpenGL no está disponible: exporta el modelo a GLB para verlo en otro programa",
     "status.error": "La operación terminó con un error",
     # Diálogos.
     "dialog.select_viewable": "Selecciona una única textura, modelo u objeto de la lista.",
@@ -66,16 +71,23 @@ MESSAGES: dict[str, str] = {
     "dialog.gl_unavailable": (
         "No se pudo iniciar OpenGL en este equipo, así que el modelo no se puede ver aquí.\n\n"
         "{error}\n\n"
-        "Extráelo: junto a cada .2 se escribe un .obj, que se abre en Blender "
-        "o en cualquier otro programa 3D."
+        "Expórtalo a GLB: el archivo se abre en Blender o en cualquier otro programa 3D."
     ),
     "dialog.select_package": "Selecciona un único paquete UPAK para abrirlo.",
     "dialog.no_table_title": "Paquete sin tabla interna",
     "dialog.no_table": "Este segmento no tiene una tabla Deathinitive separable.\n\n{error}",
     "dialog.select_files": "Selecciona uno o más archivos de la lista.",
+    "dialog.select_models": (
+        "Selecciona uno o más modelos .2 u objetos .o3d.\n\n"
+        "Están dentro de los paquetes: abre uno y elígelos ahí."
+    ),
     "dialog.confirm_title": "Confirmar extracción",
     "dialog.confirm": "Se procesarán {count:,} entradas ({size} empaquetados).\n\n¿Continuar?",
     "dialog.files_written": "{message}.\n\nArchivos escritos: {count}",
+    "dialog.export_failed": (
+        "{message}.\n\n"
+        "Archivos escritos: {count}\nSin exportar: {failed}. El motivo está en el registro."
+    ),
     # Vista previa.
     "preview.title": "Vista previa",
     "preview.title_named": "Vista previa — {name}",
@@ -113,6 +125,19 @@ MESSAGES: dict[str, str] = {
     ),
     "viewer.missing": "{count} piezas están en otros paquetes y no se muestran",
     "viewer.renderer": "OpenGL: {renderer}",
+    # Diálogo de exportación a GLB.
+    "export.title": "Exportar a GLB",
+    "export.count": "{count:,} modelos",
+    "export.output": "Salida: {path}",
+    "export.scale": "Escala",
+    "export.scale_hint": (
+        "Con 1 se conservan las unidades del juego, que otros programas leen como metros. Con 0,03 "
+        "Death mide casi 2 m."
+    ),
+    "export.bad_scale": "La escala tiene que ser un número mayor que 0.",
+    "export.side": "Textura más grande",
+    "export.side_hint": "Una textura de 2048 px tarda unos tres segundos, y una de 4096 px, más de diez.",
+    "export.start": "Exportar",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "modelo",
     "kind.lighting": "iluminación",
@@ -139,6 +164,17 @@ MESSAGES: dict[str, str] = {
     "log.model_exported": "Modelo {name}: {submeshes} submallas, {vertices:,} vértices, {triangles:,} triángulos",
     "log.model_unreadable": "El modelo {name} no se convirtió a OBJ: {error}",
     "log.materials_unreadable": "No se pudieron leer los materiales del paquete: {error}",
+    "log.glb_exporting": "Exportando {name} a GLB",
+    "log.glb_rigged": (
+        "GLB {name}: esqueleto de {rig} ({joints} nodos), {textured} de {materials} materiales con "
+        "textura, {size}"
+    ),
+    "log.glb_static": "GLB {name}: {textured} de {materials} materiales con textura, {size}",
+    "log.glb_loose_bones": "No se encontró el esqueleto de {name}: sus {count} huesos salen sin jerarquía",
+    "log.glb_missing": "{name} usa {count} piezas de otros paquetes, que no se exportan",
+    "log.glb_covered": "{name} no se repite: el .o3d con su nombre ya lo lleva entero",
+    "log.glb_failed": "{name} no se exportó: {error}",
+    "log.glb_ignored": "{count} entradas seleccionadas no son modelos ni objetos y no se exportan",
     "log.extracted": "Extraído: {name}",
     "log.extracted_size": "Extraído: {name} ({size})",
     "log.extracted_stream": "Extraído {name}: {size}",
@@ -165,6 +201,7 @@ MESSAGES: dict[str, str] = {
     "error.chunk_size": "El chunk de {name} dio {got} bytes y declaraba {expected}",
     "error.read_cancelled": "Lectura cancelada",
     "error.extraction_cancelled": "Extracción cancelada",
+    "error.export_cancelled": "Exportación cancelada",
     "error.zgfx_incomplete": "ZGFX incompleto: {written} bytes descomprimidos, se esperaban {declared}",
     "error.bank_truncated": "El banco {name} está truncado",
     "error.mixed_obp": "Se mezclaron miembros de paquetes OBP diferentes",
@@ -268,6 +305,14 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "extraer solo miembros internos que contengan este texto",
     "cli.raw_help": "no descomprimir los segmentos OBP",
     "cli.skip_space_help": "extraer sin comprobar el espacio libre (la reserva es pesimista)",
+    "cli.glb_help": "exportar modelos y objetos a GLB, con su esqueleto y sus texturas",
+    "cli.glb_filter_help": "texto contenido en la ruta del paquete",
+    "cli.glb_inner_help": "exportar solo los .2 y .o3d cuyo nombre contenga este texto",
+    "cli.scale_help": "número por el que se multiplican las unidades del juego (1 por defecto)",
+    "cli.side_help": "lado máximo de las texturas, en píxeles ({side} por defecto)",
+    "cli.bad_scale": "la escala tiene que ser un número mayor que 0",
+    "cli.no_models": "ningún .2 ni .o3d coincide con los filtros",
+    "cli.glb_none": "no se pudo exportar ningún modelo ({count} fallaron)",
     "cli.no_package": "ningún paquete coincide con los filtros",
     "cli.no_entry": "ninguna entrada coincide con los filtros",
     "cli.no_inner": "ningún recurso interno coincide con --inner-filter",

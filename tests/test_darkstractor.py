@@ -13,6 +13,8 @@ import string
 import struct
 import shutil
 import sys
+import threading
+import time
 import tkinter as tk
 import unittest
 import zlib
@@ -21,7 +23,8 @@ from tkinter import font as tkfont
 from unittest import mock
 
 from darkstractor import cli
-from darkstractor.errors import DarkstractorError, FormatError
+from darkstractor.errors import CancelledError, DarkstractorError, FormatError
+from darkstractor.export_dialog import ExportDialog
 from darkstractor.fonts import FONT_SETS, LATIN, UiFonts, font_set
 from darkstractor.formats import dds
 from darkstractor.i18n import (
@@ -40,7 +43,7 @@ from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.export_glb import export_glb, gltf_normal_map
+from darkstractor.export_glb import export_glb, export_glbs, gltf_normal_map
 from darkstractor.formats.object3d import (
     IDENTITY,
     Node,
@@ -76,7 +79,7 @@ from darkstractor.formats.zlib_stream import (
     find_next_stream,
 )
 from darkstractor.models import Archive, Entry
-from darkstractor.settings import load_settings, resolve_collision, save_settings
+from darkstractor.settings import load_settings, parse_scale, resolve_collision, save_settings
 from darkstractor.service import (
     destination_for,
     estimate_output_bytes,
@@ -614,6 +617,20 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(junk=junk):
                 self.assertEqual(resolve_collision(junk), "rename")
 
+    def test_a_scale_is_any_positive_number_with_point_or_comma(self) -> None:
+        for value, expected in (("0,03", 0.03), (" 2.5 ", 2.5), (1, 1.0), (0.5, 0.5)):
+            with self.subTest(value=value):
+                self.assertEqual(parse_scale(value), expected)
+        for junk in ("", "abc", "0", "-1", "nan", "inf", "1,2,3", True, None, [1]):
+            with self.subTest(junk=junk):
+                self.assertIsNone(parse_scale(junk))
+
+    def test_the_glb_options_survive_and_junk_goes_back_to_normal(self) -> None:
+        save_settings({"glb_scale": 0.03, "glb_texture_side": 512}, self.config)
+        self.assertEqual(load_settings(self.config), {"glb_scale": 0.03, "glb_texture_side": 512})
+        self.config.write_text('{"glb_scale": "x", "glb_texture_side": 777}', encoding="utf-8")
+        self.assertEqual(load_settings(self.config), {"glb_scale": 1.0, "glb_texture_side": 2048})
+
     def test_a_missing_file_is_not_an_error(self) -> None:
         self.assertEqual(load_settings(SCRATCH / "no_existe.json"), {})
 
@@ -909,7 +926,7 @@ def placeholders(template: str) -> set[tuple[str, str, str | None]]:
 
 #: Una clave del catálogo escrita como literal en el código.
 KEY_LITERAL = re.compile(
-    r"""["']((?:binary|cli|dds|dialog|error|gui|kind|log|note|preview|status|summary|viewer)\.[a-z0-9_]+)["']"""
+    r"""["']((?:binary|cli|dds|dialog|error|export|gui|kind|log|note|preview|status|summary|viewer)\.[a-z0-9_]+)["']"""
 )
 
 
@@ -2216,6 +2233,35 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
         self.assertEqual((result.rig.name, result.rig.package), ("hero_base", "media/characters/hero_common."))
         self._assert_points(glb_points(glb, "helmet_00"), [to_gltf(point) for point in SQUARE])
 
+    def test_the_scale_reaches_the_vertices_and_the_bones(self) -> None:
+        members = [
+            (2, b"body", make_model([
+                make_submesh(
+                    skinned=True, positions=SQUARE, indices=SQUARE_INDICES,
+                    bones=(("Head", 0), ("Spine", 1)), binds=rig_binds("Head", "Spine"),
+                    influences=[((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0))] * 4,
+                ),
+                make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+            ])),
+            (1, b"body", make_bod(BodObject(
+                "Object3D",
+                Skeleton=rig_object(RIG_NODES).properties["Skeleton"],
+                Visuals=[
+                    BodObject("SkinMeshVisual", MeshName="body", MeshID=0),
+                    BodObject("StaticMeshVisual", MeshName="body", MeshID=1, RefNode="Camera"),
+                ],
+            ))),
+        ]
+        segment = self._segment("glb_escala", members)
+        entry = list_obp_members(segment)[1]
+        glb = read_glb(export_glb(entry, [], self._output("salida_glb_escala"), scale=0.25).path.read_bytes())
+        self._assert_points(glb_points(glb, "body_00"), [to_gltf(tuple(0.25 * value for value in point)) for point in SQUARE])
+        expected = [to_gltf((0.25 * x, 0.25 * (y - 100.0), 0.25 * z)) for x, y, z in SQUARE]
+        self._assert_points(glb_points(glb, "Camera"), expected)
+        head = glb_worlds(glb[0])["Head"]
+        wanted = to_gltf(tuple(0.25 * value for value in transform_point(node_transforms(RIG_NODES)["Head"], (0.0, 0.0, 0.0))))
+        self._assert_points([transform_point(head, (0.0, 0.0, 0.0))], [wanted])
+
     def test_a_model_whose_skeleton_is_nowhere_keeps_its_bones(self) -> None:
         result, glb = self._export("glb_sin_esqueleto", [(2, b"body", skinned_model(rig_binds("Head", "Spine")))])
         self.assertIsNone(result.rig)
@@ -2386,6 +2432,82 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
                 )
                 self.assertEqual(self._image(glb, materials["Skin"]["pbrMetallicRoughness"]["baseColorTexture"])[0], expected)
 
+    def test_the_progress_grows_with_the_pixels_of_the_textures(self) -> None:
+        seen: list[float] = []
+        self._textured(
+            "glb_progreso",
+            {"A": self._material("diff", "Big", "Small"), "B": self._material("diff", "Big", "Bad")},
+            {
+                "Big": make_dds_file(solid_bc1(RED565, 9), width=12, height=12),
+                "Small": make_dds_file(solid_bc1(RED565, 1)),
+                "Bad": b"DDS nada",
+            },
+            progress=seen.append,
+        )
+        # Primero la lectura; luego 144 píxeles de 160, el resto y la ilegible, que no cuenta.
+        self.assertEqual(len(seen), 4)
+        for got, expected in zip(seen, (0.05, 0.05 + 0.95 * 0.9, 1.0, 1.0)):
+            self.assertAlmostEqual(got, expected)
+
+    def test_a_batch_goes_on_after_a_failure_and_never_steps_on_itself(self) -> None:
+        good = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)] * 2)
+        lonely = BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="elsewhere", MeshID=0)])
+        # El objeto deja fuera la segunda submalla de su modelo: no son lo mismo.
+        statue = BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="wall", MeshID=0)])
+        segment = self._segment("glb_tanda", [(1, b"wall", make_bod(statue)), (1, b"lonely", make_bod(lonely)), (2, b"wall", good)])
+        entries = list_obp_members(segment)
+        for policy, again in (("rename", 2), ("overwrite", 2), ("skip", 0)):
+            with self.subTest(policy=policy):
+                output = self._output(f"salida_glb_tanda_{policy}")
+                log: list[str] = []
+                steps: list[tuple[int, float]] = []
+                batch = export_glbs(
+                    entries, [], output, policy=policy, log=log.append,
+                    progress=lambda position, fraction: steps.append((position, fraction)),
+                )
+                # wall.o3d y wall.2 dan el mismo nombre: el segundo no pisa al primero.
+                self.assertEqual([path.name for path in batch.written], ["wall.glb", "wall_1.glb"])
+                self.assertEqual([entry.name for entry, _error in batch.failed], [entries[1].name])
+                self.assertTrue(any("lonely.o3d was not exported" in line for line in log))
+                self.assertEqual(steps, sorted(steps))
+                self.assertEqual(steps[-1], (2, 1.0))
+                self.assertEqual(len(export_glbs(entries, [], output, policy=policy).written), again)
+
+    def test_a_model_that_its_object_draws_whole_is_not_repeated(self) -> None:
+        square = make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)
+        empty = make_submesh(skinned=False, positions=[], indices=[])
+        # La submalla 1 es el nivel de detalle de la 0, y la 2 está vacía.
+        statue = BodObject("Object3D", Visuals=[
+            BodObject("StaticMeshVisual", MeshName="Wall", MeshID=0, LODMeshID=[0, 1]),
+            BodObject("StaticMeshVisual", MeshName="other", MeshID=0),
+        ])
+        segment = self._segment("glb_entero", [
+            (1, b"wall", make_bod(statue)), (2, b"wall", make_model([square, square, empty])), (2, b"other", make_model([square])),
+        ])
+        members = list_obp_members(segment)
+        log: list[str] = []
+        steps: list[tuple[int, float]] = []
+        batch = export_glbs(
+            members, [], self._output("salida_glb_entero"), log=log.append,
+            progress=lambda position, fraction: steps.append((position, fraction)),
+        )
+        # other.2 también sale en el objeto, pero con otro nombre: se exporta aparte.
+        self.assertEqual([path.name for path in batch.written], ["wall.glb", "other.glb"])
+        self.assertTrue(any(line.startswith("wall.2 is not exported again") for line in log))
+        self.assertIn((1, 1.0), steps)
+        # Pedido él solo, sale como siempre.
+        alone = export_glbs(members[1:2], [], self._output("salida_glb_entero_solo"))
+        self.assertEqual([path.name for path in alone.written], ["wall.glb"])
+
+    def test_a_batch_stops_when_it_is_cancelled(self) -> None:
+        segment = self._segment("glb_cancelado", [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))])
+        output = self._output("salida_glb_cancelado")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(CancelledError):
+            export_glbs(list_obp_members(segment), [], output, cancel=cancel)
+        self.assertFalse(output.exists())
+
     def test_the_normal_map_points_up_and_recovers_its_blue(self) -> None:
         def turned(*pixels: tuple[int, int, int]) -> list[tuple[int, ...]]:
             image = dds.DecodedImage(len(pixels), 1, bytes(value for pixel in pixels for value in pixel), b"\x00" * len(pixels), 0, 1, None)
@@ -2414,6 +2536,217 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
         with mock.patch("darkstractor.export_glb.os.replace", side_effect=OSError), self.assertRaises(OSError):
             export_glb(entry, [], output)
         self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["wall.glb", "wall_1.glb"])
+
+
+def glb_sample(name: str) -> Archive:
+    """Un contenedor con un modelo, un objeto sin mallas a mano y una textura."""
+    source = SCRATCH / f"{name}.upak"
+    source.write_bytes(
+        make_obp(
+            [
+                (1, b"lonely", make_bod(BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="elsewhere", MeshID=0)]))),
+                (2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])),
+                (6, b"paint", make_dds_file(solid_bc1(RED565, 1))),
+            ]
+        )
+    )
+    segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+    return Archive("media.upak", source, "upak", [segment], note="note.manifest")
+
+
+class GlbCommandTests(LanguageMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.archive = glb_sample("glb_orden")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        self.output = SCRATCH / "salida_glb_orden"
+        shutil.rmtree(self.output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.output, ignore_errors=True)
+
+    def _run(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "scan_game", return_value=[self.archive]):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = cli.main(["--lang", "en", "glb", "--output", str(self.output), *argv])
+                except SystemExit as stop:
+                    code = stop.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_exports_what_matches_and_tells_what_it_could_not(self) -> None:
+        code, out, _err = self._run("--filter", "glb_orden", "--scale", "0.5")
+        self.assertEqual(code, 0)
+        written = list(self.output.rglob("*"))
+        self.assertEqual([path.name for path in written if path.is_file()], ["wall.glb"])
+        self.assertIn("lonely.o3d was not exported", out)
+        self.assertIn("GLB wall.glb: 0 of 1 materials with texture", out)
+        self.assertIn("Done: 1 files", out)
+        glb = read_glb(written[-1].read_bytes())
+        self.assertEqual(glb_points(glb, "wall_00")[0], (0.5, 2.5, -0.5))
+
+    def test_duplicates_are_renamed_or_overwritten(self) -> None:
+        for argv, expected in (((), 1), ((), 2), (("--overwrite",), 2)):
+            self._run("--filter", "glb_orden", "--inner-filter", "WALL", *argv)
+            self.assertEqual(len(list(self.output.rglob("*.glb"))), expected)
+
+    def test_errors_end_with_code_2(self) -> None:
+        cases = {
+            "no .2 or .o3d matches": ("--filter", "glb_orden", "--inner-filter", "paint"),
+            "no model could be exported (1 failed)": ("--filter", "glb_orden", "--inner-filter", "lonely"),
+            "greater than 0": ("--filter", "glb_orden", "--scale", "0"),
+            "invalid choice": ("--filter", "glb_orden", "--texture-size", "777"),
+        }
+        for message, argv in cases.items():
+            with self.subTest(message):
+                code, _out, err = self._run(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+
+
+class ExportWindowTests(LanguageMixin, unittest.TestCase):
+    """El botón «Exportar GLB…», de la lista al archivo. Se saltan si no hay Tk."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.appdata = SCRATCH / "appdata_exportar"
+        self.output = SCRATCH / "salida_exportar"
+        for folder in (self.appdata, self.output):
+            shutil.rmtree(folder, ignore_errors=True)
+            self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.archive = glb_sample("glb_ventana")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        patches = [
+            mock.patch.dict(os.environ, {"APPDATA": str(self.appdata)}),
+            mock.patch("darkstractor.gui.looks_like_game", return_value=False),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        messages = mock.patch("darkstractor.gui.messagebox")
+        self.messagebox = messages.start()
+        self.addCleanup(messages.stop)
+        from darkstractor.gui import DarkstractorApp
+
+        try:
+            self.app = DarkstractorApp("en")
+        except tk.TclError as error:
+            self.skipTest(f"Tk no disponible: {error}")
+        self.addCleanup(self._close)
+        self.app.output_var.set(str(self.output))
+        self.app._load_archives([self.archive])
+        self.app.entry_tree.selection_set("0")
+        self.app.explore_selected()
+
+    def _close(self) -> None:
+        if self.app.worker:
+            self.app.worker.join(10)
+        self.app.update_idletasks()
+        # Los temporizadores pendientes protestan si la ventana ya no existe.
+        for timer in self.app.tk.splitlist(self.app.tk.call("after", "info")):
+            self.app.after_cancel(timer)
+        self.app._on_close()
+
+    def _wait(self) -> None:
+        limit = time.monotonic() + 10
+        while str(self.app.export_button.cget("state")) == "disabled" and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(str(self.app.export_button.cget("state")), "normal")
+
+    def _dialog(self) -> ExportDialog:
+        return next(child for child in self.app.winfo_children() if isinstance(child, ExportDialog))
+
+    def _choose(self, *names: str) -> None:
+        wanted = [str(index) for index, entry in enumerate(self.app.visible_entries) if entry.name.rsplit("/", 1)[-1] in names]
+        self.app.entry_tree.selection_set(wanted)
+        self.app.export_selected()
+
+    def test_exports_the_selected_model_with_the_chosen_scale(self) -> None:
+        self._choose("wall.2", "paint.dds")
+        dialog = self._dialog()
+        dialog.scale_var.set("nada")
+        dialog.accept()
+        self.assertIn("greater than 0", dialog.error_var.get())
+        self.assertTrue(dialog.winfo_exists())
+        dialog.scale_var.set("0,5")
+        dialog.side_box.current(0)
+        dialog.accept()
+        self.assertEqual(str(self.app.export_button.cget("state")), "disabled")
+        self._wait()
+        written, = self.output.rglob("*.glb")
+        self.assertEqual(glb_points(read_glb(written.read_bytes()), "wall_00")[0], (0.5, 2.5, -0.5))
+        self.assertEqual(self.app.status_var.get(), "Export finished")
+        self.assertIn("Files written: 1", self.messagebox.showinfo.call_args.args[1])
+        self.assertIn("1 selected entries are neither", self.app.log_window.get("1.0", "end"))
+        # Las opciones se recuerdan para la próxima vez.
+        with mock.patch.object(self.app, "destroy"):
+            self.app._on_close()
+        saved = load_settings(self.appdata / "Darkstractor" / "config.json")
+        self.assertEqual((saved["glb_scale"], saved["glb_texture_side"]), (0.5, 512))
+
+    def test_a_failure_among_several_is_counted(self) -> None:
+        self._choose("wall.2", "lonely.o3d")
+        self._dialog().accept()
+        self._wait()
+        text = self.messagebox.showwarning.call_args.args[1]
+        self.assertIn("Files written: 1", text)
+        self.assertIn("Not exported: 1", text)
+
+    def test_the_only_model_that_fails_says_why(self) -> None:
+        self._choose("lonely.o3d")
+        self._dialog().accept()
+        self._wait()
+        self.assertIn("no mesh to draw", self.messagebox.showerror.call_args.args[1])
+
+    def test_without_a_model_it_explains_where_they_are(self) -> None:
+        self._choose("paint.dds")
+        self.assertIn(".o3d objects", self.messagebox.showinfo.call_args.args[1])
+        self.assertFalse(any(isinstance(child, ExportDialog) for child in self.app.winfo_children()))
+
+    def test_cancelling_leaves_no_file_and_says_so(self) -> None:
+        started, release = threading.Event(), threading.Event()
+
+        def slow(entries, *_args, cancel, progress, **_options):
+            progress(0, 0.5)
+            started.set()
+            release.wait(10)
+            raise CancelledError(t("error.export_cancelled"))
+
+        with mock.patch("darkstractor.gui.export_glbs", side_effect=slow):
+            self._choose("wall.2")
+            self._dialog().accept()
+            self.assertTrue(started.wait(10))
+            self.app._refresh_progress()
+            self.assertEqual(self.app.status_var.get(), "50.0%  •  wall.2  (1 of 1)")
+            self.app.cancel()
+            self.app._refresh_progress()
+            # El progreso ya no tapa el aviso de que se está cancelando.
+            self.assertIn("Cancelling", self.app.status_var.get())
+            release.set()
+            self._wait()
+        self.assertEqual(self.app.status_var.get(), "Export cancelled")
+
+    def test_the_filter_still_fits_in_the_narrowest_window(self) -> None:
+        self.app.geometry("940x620")
+        for code in SUPPORTED_LANGUAGES:
+            with self.subTest(language=code):
+                set_language(code)
+                self.app._apply_language()
+                self.app.update()
+                self.assertGreaterEqual(self.app.filter_label.winfo_width(), self.app.filter_label.winfo_reqwidth())
+                self.assertGreater(self.app.filter_entry.winfo_width(), 50)
+
+    def test_the_viewer_exports_what_it_shows(self) -> None:
+        self.app.model_entry = next(entry for entry in self.app.visible_entries if entry.name.endswith("wall.2"))
+        window = self.app._viewer()
+        self.assertEqual(window.export_button.cget("text"), "Export GLB…")
+        window.export_button.invoke()
+        dialog = next(child for child in window.winfo_children() if isinstance(child, ExportDialog))
+        dialog.accept()
+        self.assertEqual(str(window.export_button.cget("state")), "disabled")
+        self._wait()
+        self.assertEqual(str(window.export_button.cget("state")), "normal")
+        self.assertEqual([path.name for path in self.output.rglob("*.glb")], ["wall.glb"])
 
 
 class SceneTests(LanguageMixin, unittest.TestCase):

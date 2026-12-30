@@ -77,8 +77,22 @@ class Node:
 
 def visuals(tree: dict) -> list[Visual]:
     """Las mallas que dibuja el objeto, sin las de menos detalle."""
+    lower = lower_detail(tree)
+    return [visual for visual in _all_visuals(tree) if (visual.mesh_name.casefold(), visual.mesh_id) not in lower]
+
+
+def lower_detail(tree: dict) -> set[tuple[str, int]]:
+    """Las versiones de menos detalle: el nombre de su ``.2`` en minúsculas y su número."""
+    found: set[tuple[str, int]] = set()
+    for item in tree.get("Visuals") or []:
+        if isinstance(item, dict) and isinstance(item.get("MeshName"), str) and isinstance(item.get("LODMeshID"), list):
+            name = item["MeshName"].casefold()
+            found.update((name, lod) for lod in item["LODMeshID"][1:] if isinstance(lod, int))
+    return found
+
+
+def _all_visuals(tree: dict) -> list[Visual]:
     found: list[Visual] = []
-    lower_detail: set[tuple[str, int]] = set()
     for item in tree.get("Visuals") or []:
         if not isinstance(item, dict) or item.get(CLASS_KEY) not in VISUAL_CLASSES:
             continue
@@ -87,10 +101,7 @@ def visuals(tree: dict) -> list[Visual]:
             continue
         node = item.get("RefNode")
         found.append(Visual(item[CLASS_KEY], name, ident, node if isinstance(node, str) else None))
-        lods = item.get("LODMeshID")
-        if isinstance(lods, list):
-            lower_detail.update((name.casefold(), lod) for lod in lods[1:] if isinstance(lod, int))
-    return [visual for visual in found if (visual.mesh_name.casefold(), visual.mesh_id) not in lower_detail]
+    return found
 
 
 def multiply(a: Matrix, b: Matrix) -> Matrix:

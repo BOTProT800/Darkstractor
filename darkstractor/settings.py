@@ -6,15 +6,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
+from .export_glb import TEXTURE_MAX_SIDE, TEXTURE_SIDES
 from .i18n import resolve_language
 
 #: Solo se conserva lo que el usuario elige a mano. Cualquier otra clave del
 #: archivo se descarta al leer, para que una versión anterior o un fichero
 #: manipulado no inyecten estado en la aplicación.
-KNOWN_KEYS = frozenset({"game", "output", "auto_unpack", "collision", "language"})
+KNOWN_KEYS = frozenset(
+    {"game", "output", "auto_unpack", "collision", "language", "glb_scale", "glb_texture_side"}
+)
 
 #: Políticas de duplicados, en el orden en que las ofrece la interfaz.
 COLLISION_POLICIES = ("rename", "skip", "overwrite")
@@ -33,6 +37,22 @@ def resolve_collision(value: object) -> str:
         if value in LEGACY_COLLISION_LABELS:
             return LEGACY_COLLISION_LABELS[value]
     return DEFAULT_COLLISION
+
+
+def parse_scale(value: object) -> float | None:
+    """Una escala utilizable, o ``None``. Admite la coma decimal de quien escribe."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        scale = float(value.strip().replace(",", ".") if isinstance(value, str) else value)
+    except (ValueError, OverflowError):
+        return None
+    return scale if math.isfinite(scale) and scale > 0 else None
+
+
+def resolve_texture_side(value: object) -> int:
+    """Lado máximo de textura guardado; lo desconocido pasa al de siempre."""
+    return value if isinstance(value, int) and value in TEXTURE_SIDES else TEXTURE_MAX_SIDE
 
 
 def config_path() -> Path:
@@ -60,6 +80,10 @@ def load_settings(path: Path | None = None) -> dict[str, object]:
         values["collision"] = resolve_collision(values["collision"])
     if "language" in values:
         values["language"] = resolve_language(values["language"])
+    if "glb_scale" in values:
+        values["glb_scale"] = parse_scale(values["glb_scale"]) or 1.0
+    if "glb_texture_side" in values:
+        values["glb_texture_side"] = resolve_texture_side(values["glb_texture_side"])
     return values
 
 
