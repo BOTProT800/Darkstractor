@@ -113,6 +113,9 @@ MESSAGES: dict[str, str] = {
     "viewer.solid": "Sólido",
     "viewer.hide_textures": "Ocultar texturas",
     "viewer.show_textures": "Mostrar texturas",
+    "viewer.hide_bones": "Ocultar huesos",
+    "viewer.show_bones": "Mostrar huesos",
+    "viewer.finding_bones": "Buscando huesos…",
     "viewer.textures": "{found} de {total} materiales con textura",
     "viewer.hint": "Botón izquierdo: girar  •  Botón derecho: desplazar  •  Rueda: zoom",
     "viewer.parts": "PIEZAS",
@@ -168,6 +171,7 @@ MESSAGES: dict[str, str] = {
     "binary.default_label": "archivo",
     # Registro.
     "log.preview_error": "Vista previa: {error}",
+    "log.bones_failed": "No se pudo leer el esqueleto de {name}: {error}",
     "log.scan_done": "Análisis completo: {count} contenedores",
     "log.files_written": "Completado: {count} archivos escritos",
     "log.bank_unreadable": "No se pudo leer el banco {name}: {error}",

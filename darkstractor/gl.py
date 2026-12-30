@@ -26,6 +26,8 @@ import sys
 from .errors import DarkstractorError
 from .i18n import t
 
+GL_POINTS = 0x0000
+GL_LINES = 0x0001
 GL_TRIANGLES = 0x0004
 GL_UNSIGNED_BYTE = 0x1401
 GL_UNSIGNED_SHORT = 0x1403
@@ -34,6 +36,7 @@ GL_COLOR_BUFFER_BIT = 0x00004000
 GL_DEPTH_BUFFER_BIT = 0x00000100
 GL_VERTEX_ARRAY = 0x8074
 GL_NORMAL_ARRAY = 0x8075
+GL_COLOR_ARRAY = 0x8076
 GL_TEXTURE_COORD_ARRAY = 0x8078
 GL_DEPTH_TEST = 0x0B71
 GL_LEQUAL = 0x0203
@@ -54,6 +57,8 @@ GL_PROJECTION = 0x1701
 GL_MODELVIEW = 0x1700
 GL_LINE = 0x1B01
 GL_FILL = 0x1B02
+GL_POINT_SMOOTH = 0x0B10
+GL_LINE_SMOOTH = 0x0B20
 GL_TEXTURE_2D = 0x0DE1
 GL_RGB = 0x1907
 GL_RGBA = 0x1908
@@ -70,6 +75,9 @@ GL_UNPACK_ALIGNMENT = 0x0CF5
 GL_PACK_ALIGNMENT = 0x0D05
 GL_ALPHA_TEST = 0x0BC0
 GL_GREATER = 0x0204
+GL_BLEND = 0x0BE2
+GL_SRC_ALPHA = 0x0302
+GL_ONE_MINUS_SRC_ALPHA = 0x0303
 GL_MAX_TEXTURE_SIZE = 0x0D33
 GL_VENDOR = 0x1F00
 GL_RENDERER = 0x1F01
@@ -138,16 +146,20 @@ _pointer = ctypes.c_void_p
 _GL_FUNCTIONS = {
     "glAlphaFunc": (None, _enum, _float),
     "glBindTexture": (None, _enum, ctypes.c_uint),
+    "glBlendFunc": (None, _enum, _enum),
     "glCallList": (None, ctypes.c_uint),
     "glClear": (None, ctypes.c_uint),
     "glClearColor": (None, _float, _float, _float, _float),
     "glColor3f": (None, _float, _float, _float),
+    "glColor4f": (None, _float, _float, _float, _float),
     "glColorMaterial": (None, _enum, _enum),
+    "glColorPointer": (None, _int, _enum, _int, _pointer),
     "glDeleteLists": (None, ctypes.c_uint, _int),
     "glDeleteTextures": (None, _int, ctypes.POINTER(ctypes.c_uint)),
     "glDepthFunc": (None, _enum),
     "glDisable": (None, _enum),
     "glDisableClientState": (None, _enum),
+    "glDrawArrays": (None, _enum, _int, _int),
     "glDrawElements": (None, _enum, _int, _enum, _pointer),
     "glEnable": (None, _enum),
     "glEnableClientState": (None, _enum),
@@ -163,12 +175,14 @@ _GL_FUNCTIONS = {
     "glLightModelfv": (None, _enum, ctypes.POINTER(_float)),
     "glLightModeli": (None, _enum, _int),
     "glLightfv": (None, _enum, _enum, ctypes.POINTER(_float)),
+    "glLineWidth": (None, _float),
     "glLoadIdentity": (None,),
     "glMatrixMode": (None, _enum),
     "glMultMatrixf": (None, ctypes.POINTER(_float)),
     "glNewList": (None, ctypes.c_uint, _enum),
     "glNormalPointer": (None, _enum, _int, _pointer),
     "glPixelStorei": (None, _enum, _int),
+    "glPointSize": (None, _float),
     "glPolygonMode": (None, _enum, _enum),
     "glPopMatrix": (None,),
     "glPushMatrix": (None,),

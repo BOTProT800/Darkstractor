@@ -137,6 +137,9 @@ MESSAGES: dict[str, str] = {
     "viewer.solid": "实体",
     "viewer.hide_textures": "隐藏纹理",
     "viewer.show_textures": "显示纹理",
+    "viewer.hide_bones": "隐藏骨骼",
+    "viewer.show_bones": "显示骨骼",
+    "viewer.finding_bones": "正在查找骨骼…",
     "viewer.textures": "{found} / {total} 个材质有纹理",
     "viewer.hint": "左键：旋转  •  右键：平移  •  滚轮：缩放",
     "viewer.parts": "部件",
@@ -189,6 +192,7 @@ MESSAGES: dict[str, str] = {
     "binary.default_label": "文件",
     # Registro.
     "log.preview_error": "预览：{error}",
+    "log.bones_failed": "无法读取 {name} 的骨架：{error}",
     "log.scan_done": "扫描完成：{count} 个容器",
     "log.files_written": "完成：已写入 {count} 个文件",
     "log.bank_unreadable": "无法读取音频库 {name}：{error}",

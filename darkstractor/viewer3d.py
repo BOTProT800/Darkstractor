@@ -22,17 +22,27 @@ desde `textures.py`: un nivel S3TC que se sube con ``glCompressedTexImage2D``
 o píxeles para ``glTexImage2D``. La V de las UV se pasa tal cual: el DDS entra
 con su primera fila en t = 0, que es justo como la lee el juego. Una vez en
 OpenGL, los bytes de la textura se sueltan.
+
+Los huesos se dibujan encima del modelo: una línea de cada padre a su hijo y un
+punto en cada hueso, sin prueba de profundidad para que la malla no los tape.
+Antes se atenúa el modelo con un triángulo del color del fondo que cubre la
+vista, y así no hay transparencias que ordenar. Los vértices se montan al llegar
+el esqueleto y no en cada fotograma. La raíz puede estar a cientos de veces el
+radio del modelo: por eso los huesos llevan su propia proyección, con la misma
+apertura y el plano lejano mucho más atrás, y no cuentan al encuadrar.
 """
 
 from __future__ import annotations
 
 import ctypes
 import math
+import struct
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 
 from . import gl
+from .export_glb import SceneSkeleton
 from .i18n import t
 from .scene import Scene
 from .textures import COMPRESSED_MAX_SIDE, CUTOUT_THRESHOLD, TextureImage, TextureOptions, TextureSet
@@ -49,6 +59,41 @@ ZOOM_STEP = 0.85
 CHECKED, UNCHECKED = "☑", "☐"
 SOLID_COLOUR = (0.78, 0.78, 0.76)
 WIRE_COLOUR = (0.55, 0.85, 0.65)
+#: Los huesos que usa el modelo y los que solo tienen alguno de esos debajo.
+USED_BONE_COLOUR = (0.36, 0.80, 0.98)
+OTHER_BONE_COLOUR = (0.45, 0.50, 0.58)
+#: En píxeles.
+BONE_LINE_WIDTH = 2.0
+BONE_POINT_SIZE = 6.0
+#: Cuánto tapa al modelo el triángulo que lo atenúa bajo los huesos.
+VEIL_OPACITY = 0.4
+#: Ese triángulo, en coordenadas de recorte: la vista es el cuadrado de -1 a 1.
+_VEIL = struct.pack("<9f", -1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0)
+#: Los f32 de cada vértice de `bone_arrays`: tres de posición y tres de color.
+_BONE_FLOATS = 6
+
+
+def bone_arrays(skeleton: SceneSkeleton) -> tuple[bytes, int, int]:
+    """Los huesos a la vista, como vértices para ``glDrawArrays``.
+
+    Van primero los extremos de las líneas, de dos en dos, y después los puntos;
+    los dos números dicen cuántos vértices hay de cada cosa. Una línea lleva el
+    color del hueso que cuelga. En cada grupo, los que usa el modelo van al
+    final: sin prueba de profundidad, lo último que se pinta queda encima.
+    """
+    lines: list[float] = []
+    points: list[float] = []
+    for used, colour in ((False, OTHER_BONE_COLOUR), (True, USED_BONE_COLOUR)):
+        for position in sorted(skeleton.shown):
+            if (position in skeleton.used) != used:
+                continue
+            here = (*skeleton.origin(position), *colour)
+            parent = skeleton.joints[position].parent
+            if parent >= 0:
+                lines.extend((*skeleton.origin(parent), *colour, *here))
+            points.extend(here)
+    values = lines + points
+    return struct.pack(f"<{len(values)}f", *values), len(lines) // _BONE_FLOATS, len(points) // _BONE_FLOATS
 
 
 class ModelWindow(tk.Toplevel):
@@ -57,7 +102,7 @@ class ModelWindow(tk.Toplevel):
     def __init__(self, master: tk.Misc, *, on_export: Callable[[], None] | None = None) -> None:
         super().__init__(master)
         self.geometry("1080x720")
-        self.minsize(560, 380)
+        self.minsize(660, 380)
         self.configure(bg="#111317")
 
         self.context: gl.Context | None = None
@@ -74,6 +119,15 @@ class ModelWindow(tk.Toplevel):
         self.material_textures: dict[str, tuple[int, bool]] = {}
         self.texture_ids: list[int] = []
         self.show_textures = True
+        #: El esqueleto llega después que el modelo, con `set_skeleton`.
+        self.skeleton: SceneSkeleton | None = None
+        self.finding_bones = False
+        self.show_bones = False
+        #: Lo que dio `bone_arrays`. OpenGL lee esos bytes en cada fotograma: hay
+        #: que mantenerlos vivos.
+        self.bone_data = b""
+        self.bone_line_vertices = 0
+        self.bone_points = 0
         self.yaw = DEFAULT_YAW
         self.pitch = DEFAULT_PITCH
         self.distance = 10.0
@@ -93,6 +147,8 @@ class ModelWindow(tk.Toplevel):
         self.mode_button.pack(side="left", padx=(8, 0))
         self.texture_button = ttk.Button(bar, command=self.toggle_textures)
         self.texture_button.pack(side="left", padx=(8, 0))
+        self.bones_button = ttk.Button(bar, command=self.toggle_bones)
+        self.bones_button.pack(side="left", padx=(8, 0))
         # Exporta el modelo entero, aunque aquí se hayan ocultado piezas.
         self.export_button = ttk.Button(bar, command=on_export or (lambda: None))
         if on_export is not None:
@@ -156,6 +212,7 @@ class ModelWindow(tk.Toplevel):
         self.texture_button.configure(
             text=t("viewer.hide_textures" if self.show_textures else "viewer.show_textures")
         )
+        self._update_bones_button()
         self.export_button.configure(text=t("gui.export_glb"))
         self.hint_label.configure(text=t("viewer.hint"))
         self.parts_label.configure(text=t("viewer.parts"))
@@ -166,6 +223,14 @@ class ModelWindow(tk.Toplevel):
 
     def set_export_enabled(self, enabled: bool) -> None:
         self.export_button.configure(state="normal" if enabled else "disabled")
+
+    def _update_bones_button(self) -> None:
+        """Se busca el esqueleto, no hay nada que enseñar, o los huesos se ven o no."""
+        if self.finding_bones:
+            text = t("viewer.finding_bones")
+        else:
+            text = t("viewer.hide_bones" if self.show_bones and self.bone_points else "viewer.show_bones")
+        self.bones_button.configure(text=text, state="normal" if self.bone_points else "disabled")
 
     def _update_title(self) -> None:
         name = self.scene.name if self.scene else ""
@@ -226,6 +291,7 @@ class ModelWindow(tk.Toplevel):
         g.glEnable(gl.GL_COLOR_MATERIAL)
         g.glTexEnvi(gl.GL_TEXTURE_ENV, gl.GL_TEXTURE_ENV_MODE, gl.GL_MODULATE)
         g.glAlphaFunc(gl.GL_GREATER, CUTOUT_THRESHOLD)
+        g.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
         self._compressed_upload = None
         if "GL_EXT_texture_compression_s3tc" in self.context.extensions:
             self._compressed_upload = self.context.compressed_tex_image_2d()
@@ -242,6 +308,9 @@ class ModelWindow(tk.Toplevel):
     def show(self, scene: Scene, textures: TextureSet | None = None) -> None:
         """Carga una escena, la encuadra y deja la ventana al frente.
 
+        Quien la llama busca después su esqueleto y lo trae con `set_skeleton`:
+        hasta entonces el botón de los huesos dice que se están buscando.
+
         Puede lanzar `gl.GLUnavailable` si es la primera vez y no hay OpenGL.
         """
         self.deiconify()
@@ -251,6 +320,7 @@ class ModelWindow(tk.Toplevel):
         self._forget_scene()
         self.scene = scene
         self.visible = [True] * len(scene.parts)
+        self.finding_bones = True
         self._compile()
         self._upload_textures(textures)
         self.parts.delete(*self.parts.get_children())
@@ -261,7 +331,22 @@ class ModelWindow(tk.Toplevel):
             )
         self._update_title()
         self._update_info()
+        self._update_bones_button()
         self.frame()
+
+    def set_skeleton(self, scene: Scene, skeleton: SceneSkeleton | None) -> None:
+        """Recibe el esqueleto de ``scene``, o ``None`` si no se pudo leer.
+
+        Si entretanto se abrió otro modelo, ya no hace falta y se descarta.
+        """
+        if scene is not self.scene:
+            return
+        self.finding_bones = False
+        self.skeleton = skeleton
+        if skeleton is not None:
+            self.bone_data, self.bone_line_vertices, self.bone_points = bone_arrays(skeleton)
+        self._update_bones_button()
+        self.redraw()
 
     def _forget_scene(self) -> None:
         if self.context is not None and (self.list_count or self.texture_ids):
@@ -276,6 +361,9 @@ class ModelWindow(tk.Toplevel):
         self.texture_ids = []
         self.material_textures = {}
         self.textures = None
+        self.skeleton = None
+        self.bone_data = b""
+        self.bone_line_vertices = self.bone_points = 0
         self.scene = None
 
     def _upload_textures(self, textures: TextureSet | None) -> None:
@@ -410,6 +498,11 @@ class ModelWindow(tk.Toplevel):
         )
         self.redraw()
 
+    def toggle_bones(self) -> None:
+        self.show_bones = not self.show_bones
+        self._update_bones_button()
+        self.redraw()
+
     def set_visible(self, index: int, visible: bool) -> None:
         if self.scene is None or not 0 <= index < len(self.visible):
             return
@@ -481,13 +574,7 @@ class ModelWindow(tk.Toplevel):
         g.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
 
         near = max(self.distance - 3 * self.radius, self.distance * 0.01, 1e-3)
-        far = self.distance + 3 * self.radius
-        top = near * math.tan(math.radians(FIELD_OF_VIEW / 2))
-        right = top * width / height
-        g.glMatrixMode(gl.GL_PROJECTION)
-        g.glLoadIdentity()
-        g.glFrustum(-right, right, -top, top, near, far)
-        g.glMatrixMode(gl.GL_MODELVIEW)
+        self._set_projection(width, height, near, self.distance + 3 * self.radius)
         g.glLoadIdentity()
         # La luz se fija en el espacio de la cámara: alumbra siempre de frente.
         g.glLightfv(gl.GL_LIGHT0, gl.GL_POSITION, gl.floats(-0.35, 0.45, 1.0, 0.0))
@@ -507,7 +594,19 @@ class ModelWindow(tk.Toplevel):
             self._draw_parts()
         g.glDisable(gl.GL_TEXTURE_2D)
         g.glDisable(gl.GL_ALPHA_TEST)
+        if self.show_bones and self.bone_points:
+            self._draw_bones(width, height)
         context.swap()
+
+    def _set_projection(self, width: int, height: int, near: float, far: float) -> None:
+        """La perspectiva entre esos dos planos; deja activa la matriz del modelo."""
+        g = self.context.gl
+        top = near * math.tan(math.radians(FIELD_OF_VIEW / 2))
+        right = top * width / height
+        g.glMatrixMode(gl.GL_PROJECTION)
+        g.glLoadIdentity()
+        g.glFrustum(-right, right, -top, top, near, far)
+        g.glMatrixMode(gl.GL_MODELVIEW)
 
     def _use_material(self, material: str) -> None:
         """Textura y recorte del tramo; sin textura, el gris de siempre."""
@@ -549,6 +648,56 @@ class ModelWindow(tk.Toplevel):
             g.glPopMatrix()
         if direct:
             self._enable_arrays(False)
+
+    def _draw_bones(self, width: int, height: int) -> None:
+        """Atenúa lo ya dibujado y pinta los huesos encima.
+
+        Deja el estado de OpenGL como estaba, salvo la luz y el modo de los
+        polígonos, que `_draw` fija en cada fotograma. Lo que más importa es el
+        array de color: si se quedara activo, el siguiente ``glDrawElements``
+        leería de unos bytes que ya pueden no existir.
+        """
+        g = self.context.gl
+        g.glDisable(gl.GL_LIGHTING)
+        g.glDisable(gl.GL_DEPTH_TEST)
+        # En modo alambre, del triángulo solo saldrían los bordes.
+        g.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+        g.glEnable(gl.GL_BLEND)
+        g.glEnableClientState(gl.GL_VERTEX_ARRAY)
+
+        g.glMatrixMode(gl.GL_PROJECTION)
+        g.glLoadIdentity()
+        g.glMatrixMode(gl.GL_MODELVIEW)
+        g.glPushMatrix()
+        g.glLoadIdentity()
+        g.glColor4f(*_CLEAR, VEIL_OPACITY)
+        g.glVertexPointer(3, gl.GL_FLOAT, 0, gl.address(_VEIL))
+        g.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
+        g.glPopMatrix()
+
+        # Sin prueba de profundidad da igual la precisión que se pierda entre dos
+        # planos tan separados.
+        near = self.distance * 1e-3
+        self._set_projection(width, height, near, near * 1e9)
+        g.glEnable(gl.GL_LINE_SMOOTH)
+        g.glEnable(gl.GL_POINT_SMOOTH)
+        g.glLineWidth(BONE_LINE_WIDTH)
+        g.glPointSize(BONE_POINT_SIZE)
+        g.glEnableClientState(gl.GL_COLOR_ARRAY)
+        start, stride = gl.address(self.bone_data), 4 * _BONE_FLOATS
+        g.glVertexPointer(3, gl.GL_FLOAT, stride, start)
+        g.glColorPointer(3, gl.GL_FLOAT, stride, start + 12)
+        g.glDrawArrays(gl.GL_LINES, 0, self.bone_line_vertices)
+        g.glDrawArrays(gl.GL_POINTS, self.bone_line_vertices, self.bone_points)
+
+        g.glDisableClientState(gl.GL_COLOR_ARRAY)
+        g.glDisableClientState(gl.GL_VERTEX_ARRAY)
+        g.glPointSize(1.0)
+        g.glLineWidth(1.0)
+        g.glDisable(gl.GL_POINT_SMOOTH)
+        g.glDisable(gl.GL_LINE_SMOOTH)
+        g.glDisable(gl.GL_BLEND)
+        g.glEnable(gl.GL_DEPTH_TEST)
 
     def destroy(self) -> None:
         if self._redraw_pending is not None:

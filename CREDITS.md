@@ -464,7 +464,8 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Author(s):** Mark Segal and Kurt Akeley, edited by Chris Frazier, as stated on the cover
   of the document; published by Silicon Graphics, Inc., and now hosted by the Khronos Group.
 - **Source:** "The OpenGL Graphics System: A Specification (Version 1.1)", 4 March 1997,
-  https://registry.khronos.org/OpenGL/specs/gl/glspec11.pdf (reachable, checked 2026-11-27).
+  https://registry.khronos.org/OpenGL/specs/gl/glspec11.pdf (reachable, checked 2026-11-27 and,
+  for the bones of the viewer, 2026-12-30).
 - **License:** the document carries "Copyright (c) 1992-1997 Silicon Graphics, Inc." and a
   notice that forbids copying it without written consent. Nothing of its text was copied: only
   the interface it describes is used, so it imposes nothing on our code.
@@ -480,7 +481,14 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   OpenGL without rearranging a single vertex, and `DrawElements` draws them from the `uint16`
   indices as stored. It also settled what OpenGL 1.1 offers on its own — display lists,
   fixed-function lighting, polygon modes — so that the viewer works with the software
-  renderer that every Windows ships.
+  renderer that every Windows ships. For the bones drawn over the model, the same section 2.8:
+  `ColorPointer` takes three floats per colour, `DrawArrays` draws lines and points straight from
+  an array, and the current colour is left indeterminate when the colour array is enabled.
+  Sections 3.3, 3.4 and 3.10 gave the size of points, the width of lines and the way their
+  smoothed edges end up in alpha; 4.1.6, the blending that uses it and that also dims the model;
+  4.1.5, that without the depth test the depth buffer is not written either; and 2.11, that
+  whatever falls outside the clip volume is cut or discarded, which is why the bones have a
+  projection of their own.
 
 ### Khronos OpenGL Registry and EXT_texture_compression_s3tc
 

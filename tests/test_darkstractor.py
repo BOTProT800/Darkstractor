@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import copy
 import io
@@ -49,7 +50,15 @@ from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.export_glb import export_glb, export_glbs, find_animations, gltf_normal_map, place_parts
+from darkstractor.export_glb import (
+    SceneSkeleton,
+    export_glb,
+    export_glbs,
+    find_animations,
+    gltf_normal_map,
+    place_parts,
+    scene_skeleton,
+)
 from darkstractor.formats.object3d import (
     IDENTITY,
     Node,
@@ -66,9 +75,9 @@ from darkstractor.formats.object3d import (
     visuals,
 )
 from darkstractor.rigs import Rig, build_skeleton, choose_rig
-from darkstractor import gl
+from darkstractor import gl, viewer3d
 from darkstractor.gl import GLUnavailable
-from darkstractor.scene import load_scene, scene_from_model
+from darkstractor.scene import Scene, load_scene, scene_from_model
 from darkstractor.textures import (
     TextureOptions,
     TextureSet,
@@ -3028,6 +3037,92 @@ class GlbExportTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
         self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["wall.glb", "wall_1.glb"])
 
 
+class SceneSkeletonTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
+    """Qué huesos enseña el visor de cada escena, de quién cuelgan y dónde están."""
+
+    def _skeleton(self, name: str, members: list[tuple[int, bytes, bytes]], *others: Entry) -> tuple[Scene, SceneSkeleton]:
+        segment = self._segment(name, members)
+        archives = [Archive("media.upak", segment.source, "upak", [segment, *others])]
+        entry = list_obp_members(segment)[0]
+        scene = load_scene(entry)
+        place_parts(scene, entry, archives)
+        return scene, scene_skeleton(scene, entry, archives)
+
+    def _assert_shown(self, skeleton: SceneSkeleton, parents: dict[str, str | None], used: set[str], shown: set[str]) -> None:
+        joints = skeleton.joints
+        self.assertEqual({joint.name: joints[joint.parent].name if joint.parent >= 0 else None for joint in joints}, parents)
+        self.assertEqual({joints[position].name for position in skeleton.used}, used)
+        self.assertEqual({joints[position].name for position in skeleton.shown}, shown)
+
+    def _places(self, skeleton: SceneSkeleton) -> dict[str, tuple[float, float, float]]:
+        return {joint.name: skeleton.origin(position) for position, joint in enumerate(skeleton.joints)}
+
+    def test_a_model_shows_its_bones_and_those_above_them(self) -> None:
+        _scene, skeleton = self._skeleton(
+            "huesos_modelo", [(2, b"body", skinned_model(rig_binds("Head"))), (1, b"rig", make_bod(rig_object(RIG_NODES)))]
+        )
+        # El sombrero está en el esqueleto, pero el modelo no lo usa. La cámara, ni eso.
+        chain = {"Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"}
+        self._assert_shown(skeleton, chain, {"Head"}, {"Root", "Spine", "Head"})
+        worlds = node_transforms(RIG_NODES)
+        for name, place in self._places(skeleton).items():
+            self._assert_points([place], [transform_point(worlds[name], (0.0, 0.0, 0.0))])
+
+    def test_a_piece_on_another_branch_brings_its_node(self) -> None:
+        drawn = BodObject(
+            "Object3D",
+            Skeleton=rig_object(RIG_NODES).properties["Skeleton"],
+            Visuals=[
+                BodObject("SkinMeshVisual", MeshName="body", MeshID=0),
+                BodObject("StaticMeshVisual", MeshName="body", MeshID=1, RefNode="Camera"),
+            ],
+        )
+        square = {"positions": SQUARE, "indices": SQUARE_INDICES}
+        meshes = [
+            make_submesh(skinned=True, bones=(("Spine", 0),), binds=rig_binds("Spine"), **square),
+            make_submesh(skinned=False, **square),
+        ]
+        scene, skeleton = self._skeleton("huesos_otra_rama", [(1, b"body", make_bod(drawn)), (2, b"body", make_model(meshes))])
+        # La cámara es del propio objeto: `hooks` no la nombra y aun así tiene que salir.
+        self.assertEqual(scene.hooks, frozenset())
+        parents = {"Camera": None, "Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"}
+        self._assert_shown(skeleton, parents, {"Camera", "Spine"}, {"Camera", "Root", "Spine"})
+
+    def test_an_object_without_bones_shows_the_nodes_of_its_pieces(self) -> None:
+        drawn = BodObject(
+            "Object3D",
+            Skeleton=sample_object().properties["Skeleton"],
+            Visuals=[BodObject("StaticMeshVisual", MeshName="door", MeshID=0, RefNode="Arm")],
+        )
+        door = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])
+        _scene, skeleton = self._skeleton("huesos_puerta", [(1, b"door", make_bod(drawn)), (2, b"door", door)])
+        # La raíz no coloca nada, pero sin ella no se vería de quién cuelga la hoja.
+        self._assert_shown(skeleton, {"Root": None, "Arm": "Root"}, {"Arm"}, {"Root", "Arm"})
+        self._assert_points([self._places(skeleton)["Arm"]], [(10.0, 0.0, 5.0)])
+
+    def test_pieces_that_hang_from_another_skeleton_show_that_one(self) -> None:
+        hero = self._segment("media/characters/hero", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        scene, skeleton = self._skeleton("media/characters/golem", pieces_of("Head", "Camera"), hero)
+        parents = {"Camera": None, "Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"}
+        self._assert_shown(skeleton, parents, {"Head", "Camera"}, {"Camera", "Root", "Spine", "Head"})
+        # Cada pieza está donde su nodo: los huesos caen sobre el modelo.
+        places = self._places(skeleton)
+        for part in scene.parts:
+            self._assert_points([part.transform[12:15]], [places[part.node]])
+
+    def test_a_weapon_shows_its_bones_where_it_is_modelled(self) -> None:
+        hero = self._segment("media/characters/hero", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        members = pieces_of("Hat", binds=rig_binds("Head", shift=50.0))
+        _scene, skeleton = self._skeleton("media/items/weapons", members, hero)
+        self._assert_shown(skeleton, {"Head": None, "Hat": "Head"}, {"Head", "Hat"}, {"Head", "Hat"})
+        x, y, z = transform_point(node_transforms(RIG_NODES)["Head"], (0.0, 0.0, 0.0))
+        self._assert_points([self._places(skeleton)["Head"]], [(x + 50.0, y, z)])
+
+    def test_there_may_be_nothing_to_show(self) -> None:
+        _scene, skeleton = self._skeleton("huesos_perdidos", pieces_of("Nobody"))
+        self._assert_shown(skeleton, {}, set(), set())
+
+
 def pose_glb(glb: tuple[dict, bytes], clip: str, seconds: float) -> tuple[dict, bytes]:
     """El mismo GLB con sus nodos como los deja un clip en ese instante, según glTF."""
     document, binary = glb
@@ -3446,6 +3541,77 @@ class ExportWindowTests(LanguageMixin, unittest.TestCase):
         while not self.app.messages.empty():
             self.app.messages.get()
 
+    def _until(self, done, seconds: float = 10.0) -> None:
+        """Atiende a la ventana hasta que se cumpla ``done``."""
+        limit = time.monotonic() + seconds
+        while not done() and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertTrue(done())
+
+    def _viewer(self):
+        """El visor, si este equipo da un contexto de OpenGL, y un modelo que abrir."""
+        try:
+            self.app._viewer().texture_options()
+        except GLUnavailable as error:
+            self.skipTest(f"OpenGL no disponible: {error}")
+        return self.app.model_window, next(entry for entry in self.app.visible_entries if entry.name.endswith("wall.2"))
+
+    def test_another_model_opens_while_the_bones_of_the_first_are_searched(self) -> None:
+        window, entry = self._viewer()
+        late, own = (scene_skeleton(boned_square(), entry, []) for _ in range(2))
+        release = threading.Event()
+        searched: list[Scene] = []
+
+        def search(scene: Scene, *_args) -> SceneSkeleton:
+            searched.append(scene)
+            if len(searched) == 1:
+                release.wait(10)
+                return late
+            return own
+
+        with (
+            mock.patch("darkstractor.gui.scene_skeleton", side_effect=search),
+            mock.patch.object(window, "set_skeleton", wraps=window.set_skeleton) as arrived,
+        ):
+            self.app._load_model(entry)
+            self._until(lambda: searched)
+            # El modelo ya se ve, y su esqueleto sigue buscándose.
+            self.assertIs(window.scene, searched[0])
+            self.assertEqual(window.bones_button.cget("text"), "Looking for bones…")
+            self.app._load_model(entry)
+            self._until(lambda: arrived.call_count == 1)
+            self.assertIs(window.scene, searched[1])
+            self.assertIs(window.skeleton, own)
+            release.set()
+            self._until(lambda: arrived.call_count == 2)
+        self.assertIs(window.skeleton, own)
+
+    def test_a_skeleton_that_cannot_be_read_is_told_in_the_log(self) -> None:
+        window, entry = self._viewer()
+        with mock.patch("darkstractor.gui.scene_skeleton", side_effect=FormatError("bad bone")):
+            self.app._load_model(entry)
+            self._until(lambda: window.scene is not None and not window.finding_bones)
+        self.assertIn(f"Could not read the skeleton of {entry.name}: bad bone", self.app.log_window.get("1.0", "end"))
+        self.assertEqual(str(window.bones_button.cget("state")), "disabled")
+        self.messagebox.showinfo.assert_not_called()
+
+    def test_the_viewer_bar_fits_in_the_narrowest_window(self) -> None:
+        window = self.app._viewer()
+        window.deiconify()
+        window.geometry("%dx%d" % window.minsize())
+        for code in SUPPORTED_LANGUAGES:
+            set_language(code)
+            self.app._apply_language()
+            for key in ("viewer.show_bones", "viewer.hide_bones", "viewer.finding_bones"):
+                for textures in ("viewer.show_textures", "viewer.hide_textures"):
+                    with self.subTest(language=code, bones=key, textures=textures):
+                        window.bones_button.configure(text=t(key))
+                        window.texture_button.configure(text=t(textures))
+                        window.update()
+                        # El último es el primero que se quedaría sin sitio.
+                        self.assertGreaterEqual(window.export_button.winfo_width(), window.export_button.winfo_reqwidth())
+
     def test_exports_the_selected_model_with_the_chosen_scale(self) -> None:
         self._choose("wall.2", "paint.dds")
         dialog = self._dialog()
@@ -3667,6 +3833,23 @@ class SceneTests(LanguageMixin, unittest.TestCase):
             load_scene(member)
 
 
+def boned_square(*nodes: Node, used: str | None = "Tip") -> Scene:
+    """Dos cuadrados, uno algo por debajo del otro, que cuelgan de un nodo.
+
+    El de debajo se dibuja el último: sin prueba de profundidad taparía al otro.
+    """
+    below = [(x + 0.5, y, z - 0.2) for x, y, z in SQUARE]
+    scene = scene_from_model("square.2", parse_model(make_model([
+        make_submesh(skinned=False, positions=positions, indices=SQUARE_INDICES, material=material)
+        for positions, material in ((SQUARE, "Red"), (below, "Stone"))
+    ])))
+    still = (0.0, 0.0, 0.0)
+    scene.nodes = list(nodes) or [Node("Root", -1, (0.0, 0.0, 3.0), still), Node("Tip", 0, (0.5, 0.0, 1.5), still), Node("Idle", 0, still, still)]
+    for part in scene.parts:
+        part.node = used
+    return scene
+
+
 class ViewerTests(LanguageMixin, unittest.TestCase):
     """Necesitan un contexto de OpenGL: se saltan si este equipo no lo da."""
 
@@ -3693,6 +3876,8 @@ class ViewerTests(LanguageMixin, unittest.TestCase):
 
         window = self.window
         window.update()
+        # Tras intercambiar los búferes se lee el fotograma anterior: se dibuja dos veces.
+        window._draw()
         window._draw()
         g = window.context.gl
         width, height = window.surface.winfo_width(), window.surface.winfo_height()
@@ -3730,9 +3915,132 @@ class ViewerTests(LanguageMixin, unittest.TestCase):
         self.assertGreater(wire, 0)
         self.assertLess(wire, solid)
 
+    def _show_boned(self, scene: Scene, textures: TextureSet | None = None) -> SceneSkeleton:
+        """Abre una escena con sus huesos ya encontrados."""
+        skeleton = scene_skeleton(scene, None, [])
+        self.window.show(scene, textures)
+        self.window.set_skeleton(scene, skeleton)
+        return skeleton
+
+    def _painted(self, pixels: bytes, colour: tuple[float, float, float]) -> int:
+        """Cuántos píxeles tienen ese color, sin contar los del borde suavizado."""
+        found = -1
+        for channel, value in enumerate(colour):
+            # Un 1 donde el canal es el pedido. Con enteros enormes no hay que ir píxel a píxel.
+            near = bytes(abs(level - 255 * value) <= 1 for level in range(256))
+            found &= int.from_bytes(pixels[channel::3].translate(near), "little")
+        return found.bit_count()
+
+    def test_a_line_joins_each_bone_to_the_one_it_hangs_from(self) -> None:
+        skeleton = scene_skeleton(boned_square(), None, [])
+        data, lines, points = viewer3d.bone_arrays(skeleton)
+        vertices = [(item[:3], item[3:]) for item in struct.iter_unpack("<6f", data)]
+        self.assertEqual((lines, points, len(vertices)), (2, 2, 4))
+        root, tip = (0.0, 0.0, 3.0), (0.5, 0.0, 4.5)
+        self.assertEqual([place for place, _colour in vertices], [root, tip, root, tip])
+        # La línea va del color del que cuelga, y el usado se pinta el último.
+        for (_place, got), wanted in zip(vertices, [viewer3d.USED_BONE_COLOUR] * 2 + [viewer3d.OTHER_BONE_COLOUR, viewer3d.USED_BONE_COLOUR]):
+            for a, b in zip(got, wanted):
+                self.assertAlmostEqual(a, b, places=6)
+
+    def test_hiding_the_bones_gives_back_the_same_image(self) -> None:
+        g = self.window.context.gl
+        # Este alfa pasa el recorte, pero se notaría si la mezcla se quedara activa.
+        texture = make_dds_file(bc3_block(200, 200, [0] * 16, RED565, RED565, [0] * 16), fourcc=b"DXT5")
+        for direct in (True, False):
+            # Sin display lists se dibuja con los arrays: ahí se vería uno de color que sobrara.
+            lists = mock.patch.object(g, "glGenLists", return_value=0) if direct else contextlib.nullcontext()
+            image = prepare_texture("red", texture, TextureOptions(False, 2048), cutout=True)
+            with lists:
+                self._show_boned(boned_square(), TextureSet({"red": image}, 2))
+            # Las dos vistas, antes de dibujar ningún hueso: después ya podrían llevar el fallo.
+            before = {}
+            for wireframe in (True, False):
+                if self.window.wireframe != wireframe:
+                    self.window.toggle_wireframe()
+                before[wireframe] = self._pixels()
+            for wireframe, plain in before.items():
+                with self.subTest(direct=direct, wireframe=wireframe):
+                    if self.window.wireframe != wireframe:
+                        self.window.toggle_wireframe()
+                    self.window.bones_button.invoke()
+                    shown = self._pixels()
+                    self.window.bones_button.invoke()
+                    self.assertEqual(self._pixels(), plain)
+                    self.assertGreater(self._painted(shown, viewer3d.USED_BONE_COLOUR), 30)
+                    self.assertGreater(self._painted(shown, viewer3d.OTHER_BONE_COLOUR), 5)
+                    # El modelo se atenúa: lo más claro se acerca al fondo, que tiene 15 de rojo.
+                    brightest = max(plain[0::3])
+                    dimmed = collections.Counter(new for old, new in zip(plain[0::3], shown[0::3]) if old == brightest)
+                    self.assertAlmostEqual(dimmed.most_common(1)[0][0], 0.6 * brightest + 0.4 * 15, delta=1.5)
+
+    def test_a_skeleton_much_larger_than_the_model_is_drawn_whole(self) -> None:
+        # Mirando hacia +Y, el nodo está 300 radios por detrás y algo más arriba.
+        still = (0.0, 0.0, 0.0)
+        self._show_boned(boned_square(Node("Tip", -1, (0.0, 600.0, 100.0), still)))
+        self.window.yaw = self.window.pitch = 0.0
+        self.window.toggle_bones()
+        self.assertGreater(self._painted(self._pixels(), viewer3d.USED_BONE_COLOUR), 10)
+
+    def test_the_bones_are_built_once_and_not_in_every_frame(self) -> None:
+        with mock.patch("darkstractor.viewer3d.bone_arrays", wraps=viewer3d.bone_arrays) as build:
+            self._show_boned(boned_square())
+            self.window.toggle_bones()
+            for _ in range(3):
+                self.window.yaw += 10
+                self._pixels()
+        self.assertEqual(build.call_count, 1)
+
+    def test_framing_does_not_count_the_bones(self) -> None:
+        self._show_boned(boned_square())
+        near = (self.window.center, self.window.radius)
+        self._show_boned(boned_square(Node("Tip", -1, (0.0, 600.0, 100.0), (0.0, 0.0, 0.0))))
+        self.window.frame()
+        self.assertEqual((self.window.center, self.window.radius), near)
+
+    def _bones_button(self) -> tuple[str, str]:
+        button = self.window.bones_button
+        return button.cget("text"), str(button.cget("state"))
+
+    def test_the_bones_button_keeps_its_state_for_the_next_model(self) -> None:
+        first, second, bare = boned_square(), boned_square(), boned_square(used=None)
+        self.assertEqual(self._bones_button(), ("Show bones", "disabled"))
+        self.window.show(first)
+        self.assertEqual(self._bones_button(), ("Looking for bones…", "disabled"))
+        self.window.set_skeleton(first, scene_skeleton(first, None, []))
+        self.assertEqual(self._bones_button(), ("Show bones", "normal"))
+        self.window.bones_button.invoke()
+        self.assertEqual(self._bones_button(), ("Hide bones", "normal"))
+        # En uno que no tiene no hay nada que ocultar, pero el siguiente los enseña.
+        self._show_boned(bare)
+        self.assertEqual(self._bones_button(), ("Show bones", "disabled"))
+        self.window.show(second)
+        self.assertEqual(self._bones_button(), ("Looking for bones…", "disabled"))
+        self.assertEqual(self._painted(self._pixels(), viewer3d.USED_BONE_COLOUR), 0)
+        self.window.set_skeleton(second, scene_skeleton(second, None, []))
+        self.assertEqual(self._bones_button(), ("Hide bones", "normal"))
+        self.assertGreater(self._painted(self._pixels(), viewer3d.USED_BONE_COLOUR), 30)
+
+    def test_a_skeleton_that_comes_late_is_dropped(self) -> None:
+        first, second = boned_square(), boned_square()
+        late = scene_skeleton(first, None, [])
+        self.window.show(first)
+        self.window.show(second)
+        self.window.set_skeleton(first, late)
+        self.assertIsNone(self.window.skeleton)
+        self.assertEqual(self._bones_button(), ("Looking for bones…", "disabled"))
+        own = scene_skeleton(second, None, [])
+        self.window.set_skeleton(second, own)
+        self.window.set_skeleton(first, late)
+        self.assertIs(self.window.skeleton, own)
+
     def test_texts_follow_the_language(self) -> None:
+        self._show_boned(boned_square())
         set_language("es")
         self.window.apply_language()
+        self.assertEqual(self.window.bones_button.cget("text"), "Mostrar huesos")
+        self.window.toggle_bones()
+        self.assertEqual(self.window.bones_button.cget("text"), "Ocultar huesos")
         self.assertEqual(self.window.frame_button.cget("text"), "Encuadrar")
         self.assertEqual(self.window.mode_button.cget("text"), "Alambre")
         self.assertEqual(self.window.texture_button.cget("text"), "Ocultar texturas")

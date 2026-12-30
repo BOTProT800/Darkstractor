@@ -89,7 +89,16 @@ from .formats.glb import (
     interleave,
 )
 from .formats.model import Bone, VertexArray, finite
-from .formats.object3d import IDENTITY, MOTION_NODE, Matrix, ancestry, invert, node_quaternion
+from .formats.object3d import (
+    IDENTITY,
+    MOTION_NODE,
+    Matrix,
+    Vector,
+    ancestry,
+    invert,
+    node_quaternion,
+    world_matrices,
+)
 from .glb_animation import AnimationWriter, MovingNode
 from .i18n import t
 from .models import Archive, Entry
@@ -148,6 +157,23 @@ class GlbBatch:
     written: list[Path] = field(default_factory=list)
     #: Los que no se pudieron exportar, con su motivo.
     failed: list[tuple[Entry, DarkstractorError]] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class SceneSkeleton:
+    """El esqueleto de una escena, para verlo sobre ella (ver `scene_skeleton`)."""
+
+    #: Sus nodos, cada uno detrás de su padre, en el espacio del modelo.
+    joints: list[Joint]
+    #: Posiciones de los que usa el modelo: sus huesos y los que colocan piezas.
+    used: frozenset[int]
+    #: Posiciones de esos y de todos los que tienen encima, hasta la raíz.
+    shown: frozenset[int]
+
+    def origin(self, position: int) -> Vector:
+        """Dónde está un nodo: la cuarta columna de su matriz."""
+        x, y, z, _last = (row[3] for row in self.joints[position].world)
+        return x, y, z
 
 
 def _bind_matrix(matrix: Matrix, scale: float) -> list[float]:
@@ -628,6 +654,38 @@ def place_parts(scene: Scene, entry: Entry, archives: Sequence[Archive], *, canc
     for part in scene.parts:
         if part.node in hooks and part.node in worlds:
             part.place(worlds[part.node])
+
+
+def scene_skeleton(
+    scene: Scene, entry: Entry, archives: Sequence[Archive], *, cancel: Event | None = None
+) -> SceneSkeleton:
+    """El esqueleto de una escena en reposo, para enseñarlo en el visor.
+
+    Con huesos es el que lleva su GLB, y con él todos los nodos que colocan
+    piezas. No bastan los de `Scene.hooks`: una pieza puede colgar de un nodo del
+    propio objeto que está en otra rama, lejos de los huesos.
+
+    Sin huesos, como en las puertas, los cofres y los constructos, son los nodos
+    que mueven las piezas, tal cual. `build_skeleton` se saltaría la raíz, que no
+    coloca ninguna, y saldrían todos sueltos.
+    """
+    bones = scene_bones(scene)
+    names = {bone.name for bone in bones}
+    used = names | {part.node for part in scene.parts if part.node}
+    rig = scene_rig(scene, entry, archives, cancel=cancel)
+    if bones:
+        joints = build_skeleton(bones, rig, used - names)
+    else:
+        nodes = rig.nodes if rig else scene.nodes
+        joints = [
+            Joint(node.name, node.parent, node.position, node_quaternion(node), (1.0, 1.0, 1.0), world)
+            for node, world in zip(nodes, world_matrices(nodes))
+        ]
+    return SceneSkeleton(
+        joints,
+        frozenset(position for position, joint in enumerate(joints) if joint.name in used),
+        frozenset(ancestry(joints, used)),
+    )
 
 
 def scene_puppet(scene: Scene, entry: Entry, rig: Rig | None) -> Puppet | None:
