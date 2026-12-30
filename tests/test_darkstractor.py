@@ -49,7 +49,7 @@ from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.export_glb import export_glb, export_glbs, find_animations, gltf_normal_map
+from darkstractor.export_glb import export_glb, export_glbs, find_animations, gltf_normal_map, place_parts
 from darkstractor.formats.object3d import (
     IDENTITY,
     Node,
@@ -2140,6 +2140,30 @@ class RigTests(LanguageMixin, unittest.TestCase):
         names = [{joint.name for joint in build_skeleton(bones, rig, animated=animated)} for animated in (False, True)]
         self.assertEqual(names[1] - names[0], {"Node Motion"})
 
+    def test_a_piece_without_bones_brings_the_node_it_hangs_from(self) -> None:
+        rig = Rig("body", "p", MOVING_NODES)
+        chain = {"Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"}
+        motion = {"Node Motion": None}
+        cases = [
+            # El mango no está en la mano, y la hoja va con el mango.
+            ("next to a bone", rig_binds("Head", shift=50.0), {"Hat"}, {"Head": None, "Hat": "Head"}, motion | chain, 50.0),
+            ("with others between them", rig_binds("Root", shift=50.0), {"Hat"}, {"Root": None, "Hat": "Root"}, motion | chain, 50.0),
+            ("in another branch", rig_binds("Head"), {"Camera"}, chain | {"Camera": None}, motion | chain | {"Camera": None}, 0.0),
+            ("without bones", {}, {"Camera", "Hat"}, {"Camera": None, "Hat": None}, motion | chain | {"Camera": None}, 0.0),
+        ]
+        for label, binds, hooks, still, moving, shift in cases:
+            bones = self._bones(binds) if binds else []
+            for animated, expected in ((False, still), (True, moving)):
+                with self.subTest(label, animated=animated):
+                    joints = build_skeleton(bones, rig, frozenset(hooks), animated=animated)
+                    self.assertEqual(self._parents(joints), expected)
+                    self._assert_in_bind_pose(joints, bones)
+                    for joint in joints:
+                        if joint.name in hooks:
+                            x, y, z = transform_point(node_transforms(MOVING_NODES)[joint.name], (1.0, 2.0, 3.0))
+                            for got, wanted in zip(transform_point(joint.world, (1.0, 2.0, 3.0)), (x + shift, y, z)):
+                                self.assertAlmostEqual(got, wanted, places=4)
+
     def test_without_a_skeleton_the_bones_come_out_loose(self) -> None:
         bones = self._bones(rig_binds("Head", "Spine"))
         joints = build_skeleton(bones, None)
@@ -2168,6 +2192,18 @@ class RigTests(LanguageMixin, unittest.TestCase):
                 with self.subTest(label):
                     self.assertEqual(choose_rig(order, bones, model="Jailer", package=own).name, expected)
         self.assertIsNone(choose_rig([Rig("a", own, RIG_NODES[:3])], bones, model="jailer", package=own))
+
+    def test_a_model_without_bones_is_known_by_the_nodes_it_asks_for(self) -> None:
+        rigs = [Rig("axeman", "x.", RIG_NODES[:3]), Rig("boss", "y.", RIG_NODES)]
+
+        def choose(*hooks: str) -> str | None:
+            rig = choose_rig(rigs, [], frozenset(hooks), model="arrow", package="z.")
+            return rig.name if rig else None
+
+        self.assertEqual(choose("Spine", "Hat"), "boss")
+        self.assertIsNone(choose("Nobody"))
+        # Que los dos nombres empiecen por «a» es casualidad: gana el más completo.
+        self.assertEqual(choose("Spine"), "boss")
 
 
 class AnmKeys:
@@ -2529,6 +2565,18 @@ class GlbFilesMixin:
                 self.assertAlmostEqual(a, b, places=places)
 
 
+def pieces_of(*nodes: str, binds: dict[str, tuple[float, ...]] | None = None) -> list[tuple[int, bytes, bytes]]:
+    """Un objeto sin nodos: una pieza fija por cada nodo de otro y, si se dan binds, una con huesos."""
+    square = {"positions": SQUARE, "indices": SQUARE_INDICES}
+    drawn = [BodObject("StaticMeshVisual", MeshName="tool", MeshID=number, RefNode=node) for number, node in enumerate(nodes)]
+    meshes = [make_submesh(skinned=False, **square) for _node in nodes]
+    if binds:
+        drawn.append(BodObject("SkinMeshVisual", MeshName="tool", MeshID=len(nodes)))
+        bones = tuple((name, index) for index, name in enumerate(binds))
+        meshes.append(make_submesh(skinned=True, bones=bones, binds=binds, **square))
+    return [(1, b"tool", make_bod(BodObject("Object3D", Visuals=drawn))), (2, b"tool", make_model(meshes))]
+
+
 class GlbExportTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
     def _export(self, name: str, members: list[tuple[int, bytes, bytes]], *, variant: int = 0, index: int = 0, others: tuple[Entry, ...] = ()):
         segment = self._segment(name, members, variant)
@@ -2675,6 +2723,58 @@ class GlbExportTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
         expected = [(10.0, 1.0, 5.0), (9.0, 0.0, 5.0), (10.0, 0.0, 6.0)]
         self._assert_points(glb_points(glb, "Arm"), [to_gltf(point) for point in expected])
         self._assert_points(glb_points(glb, "statue_01"), [to_gltf((10.0 - y, x, 5.0 + z)) for x, y, z in SQUARE])
+
+    def test_a_blade_hangs_from_a_bone_of_who_carries_it(self) -> None:
+        hero = self._segment("media/characters/hero", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        members = pieces_of("Hat", binds=rig_binds("Head", shift=50.0))
+        result, glb = self._export("media/items/weapons", members, others=(hero,))
+        document, _binary = glb
+        self.assertEqual((result.rig.name, result.joints, result.loose_parts), ("hero", 2, 0))
+        # El mango está modelado lejos de la mano, y la hoja sigue en su punta.
+        self._assert_points(glb_points(glb, "tool_01"), [to_gltf(point) for point in SQUARE])
+        moved = [transform_point(node_transforms(RIG_NODES)["Hat"], point) for point in SQUARE]
+        self._assert_points(glb_points(glb, "tool_00"), [to_gltf((x + 50.0, y, z)) for x, y, z in moved])
+        joints = [document["nodes"][joint] for joint in document["skins"][0]["joints"]]
+        self.assertEqual([joint["name"] for joint in joints], ["Head", "Hat"])
+        self.assertEqual([document["nodes"][child]["name"] for child in joints[1]["children"]], ["tool_00"])
+
+    def test_an_enemy_made_of_pieces_comes_out_assembled(self) -> None:
+        hero = self._segment("media/characters/hero_common", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        nodes = ("Head", "Spine", "Camera")
+        result, glb = self._export("media/characters/golem", pieces_of(*nodes), others=(hero,))
+        document, _binary = glb
+        self.assertEqual((result.rig.name, result.joints, result.loose_parts), ("hero", 3, 0))
+        # Ninguna malla usa el esqueleto, pero sin él Blender no haría un armazón.
+        self.assertFalse(any("skin" in node for node in document["nodes"]))
+        skin, = document["skins"]
+        self.assertEqual({document["nodes"][joint]["name"] for joint in skin["joints"]}, set(nodes))
+        # El visor las pone en el mismo sitio.
+        segment = self._segment("media/characters/golem", pieces_of(*nodes))
+        entry = list_obp_members(segment)[0]
+        scene = load_scene(entry)
+        self.assertEqual(scene.hooks, set(nodes))
+        self.assertTrue(all(part.transform is None for part in scene.parts))
+        place_parts(scene, entry, [Archive("media.upak", segment.source, "upak", [segment, hero])])
+        for number, node in enumerate(nodes):
+            with self.subTest(node):
+                expected = [transform_point(node_transforms(RIG_NODES)[node], point) for point in SQUARE]
+                self._assert_points(glb_points(glb, f"tool_{number:02d}"), [to_gltf(point) for point in expected])
+                part = scene.parts[number]
+                matrix = tuple(tuple(part.transform[4 * column + row] for column in range(4)) for row in range(4))
+                self._assert_points([transform_point(matrix, point) for point in SQUARE], expected)
+                self.assertAlmostEqual(part.bounds[0], min(x for x, _y, _z in expected), places=4)
+
+    def test_a_piece_whose_node_is_nowhere_is_told(self) -> None:
+        segment = self._segment("media/characters/lost", pieces_of("Nobody", "Node Motion"))
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        log: list[str] = []
+        batch = export_glbs(list_obp_members(segment)[:1], archives, self._output("salida_glb_perdida"), log=log.append)
+        glb = read_glb(batch.written[0].read_bytes())
+        # Node Motion está en casi todos los esqueletos: colgar de él no es estar perdida.
+        self.assertIn("tool.o3d has 1 parts whose node is in no skeleton: they come out at the origin", log)
+        for name in ("tool_00", "tool_01"):
+            self._assert_points(glb_points(glb, name), [to_gltf(point) for point in SQUARE])
+        self.assertNotIn("skins", glb[0])
 
     def test_what_gltf_forbids_is_corrected(self) -> None:
         data = bytearray(make_model([
@@ -3103,6 +3203,21 @@ class GlbAnimationTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
         world = self._posed(Head=(None, (0.0, 0.0, 45.0)))["Head"]
         self._assert_points(glb_points(pose_glb(glb, "Open", 0.5), "Head"), [to_gltf(transform_point(world, point)) for point in SQUARE], 1)
 
+    def test_a_piece_follows_the_hand_of_who_carries_it(self) -> None:
+        clip = make_anm("Swing", [
+            still_track(MOVING_NODES[2]),
+            AnmKeys("Spine", {0: turn_about(2, 0.0), 30: turn_about(2, 120.0)}, {0: MOVING_NODES[3].position}),
+            still_track(MOVING_NODES[4]),
+        ], frames=31)
+        hero = (1, b"hero", make_bod(rig_object(MOVING_NODES)))
+        world = self._posed(Spine=(None, (0.0, 0.0, 60.0)))["Hat"]
+        expected = [to_gltf(transform_point(world, point)) for point in SQUARE]
+        for label, binds in (("only a piece", None), ("with a handle", rig_binds("Head", shift=40.0))):
+            with self.subTest(label):
+                result, glb = self._animate({"swing": clip}, members=[*pieces_of("Hat", binds=binds), hero])
+                self.assertEqual((result.rig.name, result.clips, result.loose_parts), ("hero", 1, 0))
+                self._assert_points(glb_points(pose_glb(glb, "Swing", 0.5), "tool_00"), expected, 1)
+
     def test_only_the_models_a_clip_fits_carry_it(self) -> None:
         wall = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])
         clip = make_anm("Nod", [still_track(MOVING_NODES[4])], frames=1)
@@ -3290,6 +3405,21 @@ class ExportWindowTests(LanguageMixin, unittest.TestCase):
         wanted = [str(index) for index, entry in enumerate(self.app.visible_entries) if entry.name.rsplit("/", 1)[-1] in names]
         self.app.entry_tree.selection_set(wanted)
         self.app.export_selected()
+
+    def test_the_viewer_draws_the_pieces_in_their_place(self) -> None:
+        entry = self.app.visible_entries[0]
+        with (
+            mock.patch.object(self.app, "_viewer"),
+            mock.patch("darkstractor.gui.load_scene") as load,
+            mock.patch("darkstractor.gui.place_parts") as place,
+            mock.patch("darkstractor.gui.load_textures"),
+        ):
+            self.app._load_model(entry)
+            self.app.model_thread.join(10)
+        place.assert_called_once_with(load.return_value, entry, self.app.archives)
+        # Lo que se leyó no es un modelo de verdad: que no llegue al visor.
+        while not self.app.messages.empty():
+            self.app.messages.get()
 
     def test_exports_the_selected_model_with_the_chosen_scale(self) -> None:
         self._choose("wall.2", "paint.dds")

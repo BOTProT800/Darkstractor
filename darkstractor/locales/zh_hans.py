@@ -201,6 +201,7 @@ MESSAGES: dict[str, str] = {
     "log.glb_static": "GLB {name}：{textured} / {materials} 个材质有纹理，{size}",
     "log.glb_loose_bones": "未找到 {name} 的骨架：其 {count} 根骨骼导出后没有层级",
     "log.glb_missing": "{name} 使用了其他包中的 {count} 个部件，这些部件不会导出",
+    "log.glb_loose_parts": "{name} 有 {count} 个部件所在的节点不属于任何骨架：导出后位于原点",
     "log.glb_covered": "{name} 不再重复导出：同名的 .o3d 已完整包含它",
     "log.glb_clips": "{name} 包含 {count:,} 个动画",
     "log.glb_no_clips": "{name} 不含动画：所请求的动画都不适用于它",

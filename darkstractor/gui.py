@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from .clips import Clip, choose_among
 from .errors import CancelledError, DarkstractorError
 from .export_dialog import ExportDialog
-from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs, find_animations
+from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs, find_animations, place_parts
 from .fonts import UiFonts
 from .formats import dds
 from .gl import GLUnavailable
@@ -663,6 +663,7 @@ class DarkstractorApp(tk.Tk):
         def run() -> None:
             try:
                 scene = load_scene(entry)
+                place_parts(scene, entry, archives)
                 textures = load_textures(scene, entry, archives, options)
             except Exception as exc:
                 self.messages.put(("model-error", exc))

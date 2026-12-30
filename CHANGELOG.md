@@ -22,7 +22,9 @@ of the tree at commit `839467e`.
   vertex stays within 0.11 game units of where the `.2` puts it, except in five models, where it
   reaches 0.62.
 - An `.o3d` is exported as the viewer draws it, each static piece on its node, which the OBJ of a
-  `.2` cannot do.
+  `.2` cannot do. The node can be in the skeleton of another file: the blades of a scythe hang from
+  a bone of Death, and a construct is up to 280 pieces without a single node of its own. It comes
+  out with the skeleton they hang from, ready to be animated.
 - The GLB carries the colour texture and the normal map of each material as PNG. Alpha cuts holes
   only where it is a mask (hair, capes, cloth), and cloth, feathers and awnings are visible from
   both sides, as their material says. Normal maps are turned from the Direct3D convention of the
@@ -58,6 +60,9 @@ of the tree at commit `839467e`.
   The progress text used to cover it at once.
 - After opening a package, the status line keeps saying how many resources it holds. A refresh of
   the list used to cover it a moment later.
+- The 3D viewer assembles the objects whose pieces hang from the skeleton of another file, which it
+  used to pile up at the origin: the constructs, the double scythes, the claws and the gauntlets
+  among them, 184 in all. The first one takes about two seconds more to open.
 
 ## [0.6.0] - 2026-12-17
 

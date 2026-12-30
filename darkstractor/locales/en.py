@@ -186,6 +186,7 @@ MESSAGES: dict[str, str] = {
     "log.glb_static": "GLB {name}: {textured} of {materials} materials with texture, {size}",
     "log.glb_loose_bones": "The skeleton of {name} was not found: its {count} bones come out without a hierarchy",
     "log.glb_missing": "{name} uses {count} parts from other packages, which are not exported",
+    "log.glb_loose_parts": "{name} has {count} parts whose node is in no skeleton: they come out at the origin",
     "log.glb_covered": "{name} is not exported again: the .o3d with its name already carries it whole",
     "log.glb_clips": "{name} carries {count:,} animations",
     "log.glb_no_clips": "{name} carries no animations: none of those asked for fits it",

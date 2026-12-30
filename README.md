@@ -34,7 +34,7 @@ out into the output folder you pick, and the game files are left exactly as they
 - Exports `.2` models and `.o3d` objects to GLB (binary glTF 2.0) when asked to: one file with
   the mesh, its skeleton and weights, and the colour textures and normal maps inside. The
   skeleton is found by itself, even when it lives in another package, and an `.o3d` comes out
-  assembled, each static piece on its node.
+  assembled, each static piece on its node, even when that node is a bone of whoever carries it.
 - Finds the animations that fit a model among the 6 865 `.anm` clips of the game, and puts the
   ones you choose in its GLB with their original keys: for characters, for weapons, which follow
   the hand that holds them, and for objects without bones, such as doors and chests.
@@ -226,13 +226,18 @@ out.
   seconds for one of 2048 px. A character has a handful; some pieces of scenery, more than a
   hundred, so a smaller texture size helps there.
 - Some characters come in several files: Absolom's torso, for instance, is in `absolom_body.o3d`
-  and not in `absolom.o3d`. An `.o3d` only exports the meshes that live in its own package, as in
-  the viewer; if there is none, it cannot be exported.
+  and not in `absolom.o3d`, and the lid of the common chest, in `chest_normal_attachments.o3d` and
+  `chest_normal_attachments_b.o3d`. Exported with the same scale and the same animations, they fit
+  together. An `.o3d` only exports the meshes that live in its own package, as in the viewer; if
+  there is none, it cannot be exported.
 - The skeleton of a model is chosen by its bones, because no file says which one it is: the one
   that has them all and agrees best with their pose. In the whole game a single model with bones
   (`visual_armleg.2`) has none, and its bones come out without a hierarchy. Most weapons are
   modelled at the origin and not in Death's hand, so they carry only their own bones. With
-  animations they also bring the ones they hang from, from the root to the hand.
+  animations they also bring the ones they hang from, from the root to the hand. A weapon made only
+  of pieces without bones, such as the claws, comes out where the hand is.
+- Fifteen objects, most of them legendary pickups, hang from a node that is in no file. Their
+  pieces come out at the origin, and the log says so.
 - The `.mtl` names the colour texture as a `.dds` file in the same folder. It is found there when
   the texture lives in the same package as the model and that package was extracted too;
   otherwise extract the texture by name. The `.2` files under `maps/` are not converted, neither

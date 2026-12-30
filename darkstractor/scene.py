@@ -12,6 +12,12 @@ Un ``.2`` suelto se dibuja tal cual, en el espacio en que lo guarda el
 archivo. Un ``.o3d`` se monta como lo hace el juego: cada visual toma una
 submalla de un ``.2`` del mismo paquete y, si es estática, la coloca con la
 transformación de su nodo (ver `formats/object3d.py`).
+
+En 199 objetos ese nodo no es suyo sino de otro esqueleto, y aquí la pieza se
+queda en el origen: la hoja de una guadaña cuelga de un hueso de Death, y los
+constructos son hasta 280 piezas sueltas sin un solo nodo. `Scene.hooks` dice
+qué nodos faltan y `export_glb.place_parts` lleva las piezas a su sitio, en
+todos menos en 15 cuyo nodo no está en ningún archivo.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from .formats.deathinitive_obp import parse_deathinitive_obp
 from .formats.model import Bone, Model, Submesh, parse_model
 from .formats.object3d import (
     IDENTITY,
+    MOTION_NODE,
     Matrix,
     Node,
     column_major,
@@ -53,12 +60,17 @@ class ScenePart:
     name: str = ""
     #: Los huesos de la paleta de la submalla, en el orden de sus índices.
     bones: list[Bone] = field(default_factory=list)
-    #: Nodo del objeto que coloca la pieza, si es estática.
+    #: Nodo que coloca la pieza, si es estática. Puede no ser del objeto.
     node: str | None = None
 
     @property
     def materials(self) -> list[str]:
         return [item.name for item in self.submesh.materials]
+
+    def place(self, matrix: Matrix) -> None:
+        """La lleva de donde la guarda el ``.2`` a donde diga ``matrix``."""
+        self.transform = None if matrix is IDENTITY else column_major(matrix)
+        self.bounds = _moved_bounds(self.submesh.bounds(), matrix)
 
 
 @dataclass(slots=True)
@@ -72,6 +84,15 @@ class Scene:
     #: Los `.2`, por su nombre en minúsculas, que el `.o3d` dibuja enteros:
     #: todas sus submallas, sin contar las de menos detalle ni las vacías.
     whole: frozenset[str] = frozenset()
+
+    @property
+    def hooks(self) -> frozenset[str]:
+        """Los nodos de los que cuelgan sus piezas estáticas y que el objeto no tiene.
+
+        No cuenta `MOTION_NODE`, que no dice de qué esqueleto es.
+        """
+        own = {MOTION_NODE, *(node.name for node in self.nodes)}
+        return frozenset(part.node for part in self.parts if part.node and part.node not in own)
 
     @property
     def vertex_count(self) -> int:
@@ -161,19 +182,17 @@ def load_scene(entry: Entry, *, cancel: Event | None = None) -> Scene:
             missing.append(f"{visual.mesh_name} #{visual.mesh_id}")
             continue
         submesh = models[index].submeshes[visual.mesh_id]
-        node = visual.ref_node if not submesh.skinned and visual.ref_node in transforms else None
-        matrix = transforms[node] if node else IDENTITY
-        parts.append(
-            ScenePart(
-                _label(submesh, f"{visual.mesh_name} #{visual.mesh_id}: "),
-                submesh,
-                None if matrix is IDENTITY else column_major(matrix),
-                _moved_bounds(submesh.bounds(), matrix),
-                name=_part_name(visual.mesh_name, visual.mesh_id),
-                bones=_palette(models[index], submesh),
-                node=node,
-            )
+        part = ScenePart(
+            _label(submesh, f"{visual.mesh_name} #{visual.mesh_id}: "),
+            submesh,
+            None,
+            None,
+            name=_part_name(visual.mesh_name, visual.mesh_id),
+            bones=_palette(models[index], submesh),
+            node=visual.ref_node if not submesh.skinned else None,
         )
+        part.place(transforms.get(part.node, IDENTITY))
+        parts.append(part)
     if not parts:
         raise DarkstractorError(t("error.object_without_meshes", name=name, count=len(missing)))
     drawn = {(visual.mesh_name.casefold(), visual.mesh_id) for visual in wanted} | lower_detail(document.root)

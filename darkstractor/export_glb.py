@@ -23,6 +23,12 @@ Lo que cambia del juego a glTF:
 La matriz de bind inversa sale tal cual del ``.2``, con los ejes cambiados: la
 que se calcularía del ``.o3d`` no es siempre la misma (ver `rigs.py`).
 
+Una pieza sin huesos cuelga de su nodo. Si ese nodo es de otro esqueleto, como
+la hoja de una guadaña, sale en el del modelo como un hueso más. Un constructo
+no tiene más que piezas así: lleva su esqueleto aunque ninguna malla lo use,
+porque es lo que hace que Blender cree un armazón, con una sola acción por clip,
+y no un montón de objetos sueltos.
+
 Medido sobre los 738 modelos con huesos de ``media/``: en reposo cada vértice
 queda a menos de 0,11 unidades de donde lo pone el ``.2``, salvo en cinco
 modelos, donde llega a 0,62.
@@ -83,11 +89,11 @@ from .formats.glb import (
     interleave,
 )
 from .formats.model import Bone, VertexArray, finite
-from .formats.object3d import IDENTITY, Matrix, ancestry, invert, node_quaternion
+from .formats.object3d import IDENTITY, MOTION_NODE, Matrix, ancestry, invert, node_quaternion
 from .glb_animation import AnimationWriter, MovingNode
 from .i18n import t
 from .models import Archive, Entry
-from .rigs import MOTION_NODE, Joint, Rig, bind_inverse, build_skeleton, find_rig
+from .rigs import Joint, Rig, bind_inverse, build_skeleton, find_rig
 from .scene import Scene, ScenePart, load_scene
 from .service import destination_for, ensure_free_space, human_size
 from .textures import CUTOUT_THRESHOLD, SceneTextures, find_textures
@@ -122,7 +128,7 @@ class GlbResult:
     scene: Scene
     #: El ``.o3d`` del que sale la jerarquía de los huesos, si se encontró.
     rig: Rig | None
-    #: Nodos del esqueleto exportado; 0 si el modelo no tiene huesos.
+    #: Nodos del esqueleto exportado; 0 si no lleva ninguno.
     joints: int
     #: Materiales del GLB y cuántos de ellos llevan textura de color.
     materials: int
@@ -131,6 +137,8 @@ class GlbResult:
     #: no tiene y se quedan fuera.
     clips: int = 0
     loose_tracks: int = 0
+    #: Piezas que cuelgan de un nodo que no se encontró y se quedan en el origen.
+    loose_parts: int = 0
 
 
 @dataclass(slots=True)
@@ -447,14 +455,14 @@ def build_glb(
         created.append(writer.add_node(item, root if joint.parent < 0 else created[joint.parent]))
         joint_nodes.setdefault(joint.name, created[-1])
 
-    placed = _object_nodes(writer, scene, joint_nodes, root, scale, animated=bool(clips))
+    placed = {**joint_nodes, **_object_nodes(writer, scene, joint_nodes, root, scale, animated=bool(clips))}
     skins: list[_Skin] = []
     skinned: list[tuple[dict, _Skin]] = []
     meter = _Meter(progress)
     materials = _Materials(writer, textures, max_side, cancel, meter)
     animations = None
     if clips and rig:
-        nodes = _moving_nodes(rig, joints, {**placed, **joint_nodes})
+        nodes = _moving_nodes(rig, joints, placed)
         animations = AnimationWriter(writer, nodes, [clip.outline for clip in clips], scale)
         work = [_KEY_WORK * clip.key_count(animations.targets) for clip in clips]
         meter.expect(sum(work))
@@ -489,6 +497,9 @@ def build_glb(
             writer.node(place)["mesh"] = mesh
             busy.add(place)
 
+    if joints and not skins:
+        # Todo son piezas sin huesos: el esqueleto va igual, para Blender.
+        skins.append(_Skin())
     indices_of = {id(skin): _write_skin(writer, skin, joints, joint_nodes, root, scale) for skin in skins}
     for node, skin in skinned:
         node["skin"] = indices_of[id(skin)]
@@ -590,28 +601,47 @@ def _write_skin(
 def scene_rig(
     scene: Scene, entry: Entry, archives: Sequence[Archive], *, cancel: Event | None = None
 ) -> Rig | None:
-    """El esqueleto de una escena: el del propio ``.o3d`` si sirve, o el que se encuentre."""
-    bones = scene_bones(scene)
-    if not bones:
-        return None
-    if scene.nodes:
+    """El esqueleto de una escena: el del propio ``.o3d`` si sirve, o el que se encuentre.
+
+    ``None`` si no se encuentra o si no hace falta, porque la escena no tiene
+    huesos ni piezas que cuelguen de otro esqueleto.
+    """
+    bones, hooks = scene_bones(scene), scene.hooks
+    if bones and scene.nodes and not hooks:
         own = Rig(PurePosixPath(scene.name).stem, str(entry.metadata["obp_outer_name"]), scene.nodes)
         if own.covers(bones):
             return own
-    return find_rig(entry, bones, archives, cancel=cancel)
+    return find_rig(entry, bones, archives, hooks, cancel=cancel)
+
+
+def place_parts(scene: Scene, entry: Entry, archives: Sequence[Archive], *, cancel: Event | None = None) -> None:
+    """Lleva a su sitio las piezas de una escena que cuelgan de otro esqueleto.
+
+    Es para dibujarla: quedan donde las pone el GLB en reposo. Al exportar no
+    hace falta, porque allí cuelgan de su nodo.
+    """
+    hooks = scene.hooks
+    if not hooks:
+        return
+    joints = build_skeleton(scene_bones(scene), scene_rig(scene, entry, archives, cancel=cancel), hooks)
+    worlds = {joint.name: joint.world for joint in reversed(joints)}
+    for part in scene.parts:
+        if part.node in hooks and part.node in worlds:
+            part.place(worlds[part.node])
 
 
 def scene_puppet(scene: Scene, entry: Entry, rig: Rig | None) -> Puppet | None:
     """Lo que un clip puede mover de una escena, o ``None`` si nada.
 
-    ``rig`` es el de sus huesos; un objeto sin huesos se mueve con sus nodos.
+    ``rig`` es el de `scene_rig`; sin él, un objeto sin huesos se mueve con sus
+    propios nodos.
     """
     package = str(entry.metadata["obp_outer_name"])
     bones = scene_bones(scene)
     if bones and rig is None:
         return None
     names = {bone.name for bone in bones} | {part.node for part in scene.parts if part.node}
-    joints = build_skeleton(bones, rig, animated=True)
+    joints = build_skeleton(bones, rig, scene.hooks, animated=True)
     rig = rig or Rig(PurePosixPath(scene.name).stem, package, scene.nodes)
     puppet = make_puppet(rig, names, package, skeleton=[joint.name for joint in joints])
     return puppet if puppet.moving else None
@@ -681,7 +711,7 @@ def export_glb(
     rig = scene_rig(scene, entry, archives, cancel=cancel)
     puppet = scene_puppet(scene, entry, rig) if clips else None
     chosen = clips(puppet) if puppet else []
-    joints = build_skeleton(scene_bones(scene), rig, animated=bool(chosen))
+    joints = build_skeleton(scene_bones(scene), rig, scene.hooks, animated=bool(chosen))
     textures = find_textures(scene, entry, list(archives), normals=True, cancel=cancel)
     if progress:
         progress(_LOADED)
@@ -709,8 +739,10 @@ def export_glb(
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    loose = _loose_tracks(chosen, puppet.rig) if puppet else 0
-    return GlbResult(destination, scene, rig, len(joints), materials, textured, len(chosen), loose)
+    tracks = _loose_tracks(chosen, puppet.rig) if puppet else 0
+    lost = scene.hooks - {joint.name for joint in joints}
+    parts = sum(part.node in lost for part in scene.parts)
+    return GlbResult(destination, scene, rig, len(joints), materials, textured, len(chosen), tracks, parts)
 
 
 def _loose_tracks(clips: Sequence[Clip], rig: Rig) -> int:
@@ -806,6 +838,8 @@ def _log_result(name: str, result: GlbResult, log: Log, *, animated: bool) -> No
         log(t("log.glb_loose_bones", name=name, count=result.joints))
     if result.scene.missing:
         log(t("log.glb_missing", name=name, count=len(result.scene.missing)))
+    if result.loose_parts:
+        log(t("log.glb_loose_parts", name=name, count=result.loose_parts))
     if result.clips:
         log(t("log.glb_clips", name=name, count=result.clips))
     elif animated:

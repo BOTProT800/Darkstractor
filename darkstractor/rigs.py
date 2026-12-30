@@ -21,13 +21,20 @@ Un clip dice dónde está cada nodo respecto a su padre, así que para animar un
 modelo hacen falta también los nodos de los que cuelga. Los tiene siempre que
 sale entera su rama; en esos 133 se añaden al llevar clips, y solo ellos: de la
 raíz al arma hay entre 7 y 19 nodos, y en la rama entera de Death, 164.
+
+Hay además piezas sin huesos que cuelgan de un nodo de otro ``.o3d``: las hojas
+de las guadañas, las garras, las armas de muchos enemigos y los constructos
+enteros. Ese nodo es un hueso más del esqueleto que se busca y se exporta, solo
+que no tiene postura de bind: está donde lo pone el ``.o3d`` respecto al hueso
+del que cuelga. Así la hoja va en la punta del mango, aunque el arma no esté en
+la mano.
 """
 
 from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from threading import Event
@@ -38,6 +45,7 @@ from .formats.deathinitive_obp import parse_deathinitive_obp
 from .formats.model import Bone
 from .formats.object3d import (
     IDENTITY,
+    MOTION_NODE,
     Matrix,
     Node,
     Quaternion,
@@ -58,10 +66,6 @@ from .service import MEMORY_READ_LIMIT, OBJECT_TYPE, read_obp_members
 
 #: Paquetes donde se busca un esqueleto que no está en el del modelo.
 SHARED_FOLDER = "/characters/"
-
-#: El nodo en el que los clips guardan lo que avanza el personaje. Casi siempre
-#: está suelto, sin nada colgado, y el juego lo lee aparte.
-MOTION_NODE = "Node Motion"
 
 #: Cuánto pueden separarse la postura de un ``.o3d`` y la de bind de un ``.2``
 #: para darlas por iguales: unidades del juego (Death mide unas 64) y, en el
@@ -141,7 +145,9 @@ def _joint(name: str, parent: int, local: Matrix, world: Matrix) -> Joint:
     return Joint(name, parent, *decompose(local), world)
 
 
-def build_skeleton(bones: Sequence[Bone], rig: Rig | None, *, animated: bool = False) -> list[Joint]:
+def build_skeleton(
+    bones: Sequence[Bone], rig: Rig | None, hooks: Set[str] = frozenset(), *, animated: bool = False
+) -> list[Joint]:
     """El esqueleto de un modelo, cada nodo detrás de su padre.
 
     Sin ``rig`` salen los huesos sueltos en su postura de bind. Si coincide la
@@ -151,6 +157,10 @@ def build_skeleton(bones: Sequence[Bone], rig: Rig | None, *, animated: bool = F
     cuelga de ellos. Si no coincide ninguno, solo salen los huesos del modelo,
     colgados unos de otros como en el ``rig``.
 
+    ``hooks`` son los nodos del ``rig`` de los que cuelgan piezas sin huesos.
+    Salen siempre, donde los deje el hueso del que cuelgan o, si no cuelgan de
+    ninguno del modelo, donde estén en el ``rig``.
+
     Con ``animated`` salen además los nodos que piden los clips: `MOTION_NODE`
     y, si no coincidía ninguna postura, aquellos de los que cuelgan los huesos.
     """
@@ -158,49 +168,51 @@ def build_skeleton(bones: Sequence[Bone], rig: Rig | None, *, animated: bool = F
     if rig is None:
         return [_joint(name, -1, world, world) for name, world in binds.items()]
     misplaced = rig.misplaced(bones)
-    joints: list[Joint] = []
-    #: Para cada nodo del rig, el que hace de él al exportar; -1 si ninguno.
-    exported: list[int] = []
-
+    own = binds.keys() | hooks
     apart = len(misplaced) == len(binds)
-    if apart and not animated:
-        for node in rig.nodes:
-            parent = exported[node.parent] if node.parent >= 0 else -1
-            if node.name in binds:
-                world = binds[node.name]
-                local = world if parent < 0 else multiply(invert(joints[parent].world), world)
-                joints.append(_joint(node.name, parent, local, world))
-                parent = len(joints) - 1
-            exported.append(parent)
-        return joints
-
     if apart:
-        wanted = ancestry(rig.nodes, binds)
+        wanted = ancestry(rig.nodes, own)
     else:
         roots: list[int] = []
         for position, node in enumerate(rig.nodes):
             roots.append(position if node.parent < 0 else roots[node.parent])
         branches = {root for root, node in zip(roots, rig.nodes) if node.name in binds}
         wanted = {position for position, root in enumerate(roots) if root in branches}
+        wanted |= ancestry(rig.nodes, hooks)
     if animated:
         wanted |= ancestry(rig.nodes, (MOTION_NODE,))
-    #: Nodos que ya no están donde dice el rig.
+
+    joints: list[Joint] = []
+    #: Para cada nodo del rig, el que hace de él al exportar; -1 si ninguno.
+    exported: list[int] = []
+    #: Dónde queda cada uno, también los que solo están de paso.
+    worlds: list[Matrix] = []
+    #: Los que ya no están donde dice el rig y los que no salen.
     moved: set[int] = set()
+    skipped: set[int] = set()
     for position, node in enumerate(rig.nodes):
         if position not in wanted:
             exported.append(-1)
+            worlds.append(IDENTITY)
             continue
-        parent = exported[node.parent] if node.parent >= 0 else -1
-        above = joints[parent].world if parent >= 0 else IDENTITY
-        if node.name in misplaced or (parent in moved and node.name in binds):
-            world = binds[node.name]
-            joints.append(_joint(node.name, parent, multiply(invert(above), world), world))
-            moved.add(len(joints) - 1)
+        parent, above = -1, IDENTITY
+        if node.parent >= 0:
+            parent, above = exported[node.parent], worlds[node.parent]
+        follows = node.parent in moved
+        if follows or node.name in misplaced:
+            moved.add(position)
+        placed = node.name in misplaced or (follows and node.name in binds)
+        world = binds[node.name] if placed else multiply(above, node_matrix(node))
+        worlds.append(world)
+        if apart and not animated and node.name not in own:
+            exported.append(parent)
+            skipped.add(position)
+            continue
+        if placed or node.parent in skipped:
+            local = world if parent < 0 else multiply(invert(joints[parent].world), world)
+            joints.append(_joint(node.name, parent, local, world))
         else:
-            world = multiply(above, node_matrix(node))
             joints.append(Joint(node.name, parent, node.position, node_quaternion(node), (1.0, 1.0, 1.0), world))
-            if parent in moved:
-                moved.add(len(joints) - 1)
         exported.append(len(joints) - 1)
     return joints
 
@@ -267,35 +279,54 @@ def _package_name(package: str) -> str:
     return PurePosixPath(package.rstrip(".")).name.casefold()
 
 
-def choose_rig(rigs: Iterable[Rig], bones: Sequence[Bone], *, model: str, package: str) -> Rig | None:
+def _likeness(first: str, second: str) -> int:
+    """Letras iguales con las que empiezan dos nombres; una o dos no dicen nada."""
+    count = len(os.path.commonprefix((first, second)))
+    return count if count > 2 else 0
+
+
+def choose_rig(
+    rigs: Iterable[Rig], bones: Sequence[Bone], hooks: Set[str] = frozenset(), *, model: str, package: str
+) -> Rig | None:
     """El mejor esqueleto de los que tienen todos los huesos, o ``None``.
 
-    Cuenta primero en cuántos huesos coincide la postura. A igualdad gana el
-    ``.o3d`` que dibuja ese modelo, el del mismo paquete, el de un paquete
-    compartido (``…_common``), el de nombre más parecido y el más completo.
+    Cuenta primero en cuántos huesos coincide la postura y después cuántos
+    ``hooks`` tiene (ver `build_skeleton`); si el modelo no trae huesos, alguno
+    ha de tener. A igualdad gana el ``.o3d`` que dibuja ese modelo, el del mismo
+    paquete, el de un paquete compartido (``…_common``), el de nombre más
+    parecido y el más completo.
     """
     model = _stem(model, ".2").casefold()
+
+    def fits(rig: Rig) -> bool:
+        return rig.covers(bones) if bones else not hooks.isdisjoint(rig.names)
 
     def rank(rig: Rig) -> tuple:
         own = rig.package == package
         return (
             len(rig.misplaced(bones)),
+            len(hooks - rig.names),
             not (own and model in rig.meshes),
             not own,
             not _package_name(rig.package).endswith("_common"),
-            -len(os.path.commonprefix((model, rig.name.casefold()))),
+            -_likeness(model, rig.name.casefold()),
             -len(rig.nodes),
             rig.name.casefold(),
         )
 
-    return min((rig for rig in rigs if rig.covers(bones)), key=rank, default=None)
+    return min(filter(fits, rigs), key=rank, default=None)
 
 
 def find_rig(
-    entry: Entry, bones: Sequence[Bone], archives: Sequence[Archive], *, cancel: Event | None = None
+    entry: Entry,
+    bones: Sequence[Bone],
+    archives: Sequence[Archive],
+    hooks: Set[str] = frozenset(),
+    *,
+    cancel: Event | None = None,
 ) -> Rig | None:
     """Busca el esqueleto de un ``.2`` o de un ``.o3d`` que no trae el suyo."""
-    if not bones:
+    if not bones and not hooks:
         return None
     package = str(entry.metadata["obp_outer_name"])
     rigs = _package_rigs(
@@ -303,4 +334,4 @@ def find_rig(
     )
     shared = [rig for rig in shared_rigs(archives, cancel=cancel) if rig.package != package]
     name = PurePosixPath(entry.name).name
-    return choose_rig([*rigs, *shared], bones, model=_stem(name, ".o3d"), package=package)
+    return choose_rig([*rigs, *shared], bones, hooks, model=_stem(name, ".o3d"), package=package)

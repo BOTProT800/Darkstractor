@@ -26,7 +26,8 @@ error nulo en la mediana, y ninguno de los otros once órdenes y signos se
 acerca.
 
 Las submallas con huesos ya están en el espacio del modelo; las estáticas, en
-el de su nodo, y es esta transformación la que las coloca.
+el de su nodo, y es esta transformación la que las coloca. Ese nodo no siempre
+está en el mismo ``.o3d``: puede ser de otro esqueleto (ver `rigs.py`).
 """
 
 from __future__ import annotations
@@ -51,6 +52,10 @@ IDENTITY: Matrix = (
 
 NODE_CLASS = "Node3D"
 VISUAL_CLASSES = ("StaticMeshVisual", "SkinMeshVisual", "ClothVisual")
+
+#: El nodo en el que los clips guardan lo que avanza el personaje. Está en casi
+#: todos los esqueletos, suelto y sin nada colgado, y el juego lo lee aparte.
+MOTION_NODE = "Node Motion"
 
 
 @dataclass(frozen=True, slots=True)

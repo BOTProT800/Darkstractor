@@ -44,10 +44,10 @@ from threading import Event
 from .errors import CancelledError, FormatError
 from .formats.anm import ADDITIVE, Animation, Outline, Target, parse_anm, read_outline
 from .formats.deathinitive_obp import parse_deathinitive_obp
-from .formats.object3d import Vector, ancestry
+from .formats.object3d import MOTION_NODE, Vector, ancestry
 from .i18n import t
 from .models import Archive, Entry
-from .rigs import MOTION_NODE, Rig
+from .rigs import Rig
 from .service import ANIMATION_TYPE, MEMORY_READ_LIMIT, read_obp_members
 
 #: Hash de la pista que casi todos los clips traen para la escena entera. No
