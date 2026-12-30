@@ -3971,6 +3971,102 @@ class ViewerTests(WindowMixin, LanguageMixin, unittest.TestCase):
             for a, b in zip(got, wanted):
                 self.assertAlmostEqual(a, b, places=6)
 
+    def _pointer(self, *places: tuple[float, float], button: int = 1) -> None:
+        """Pulsa el botón en el primer punto de la vista, pasa por los demás y lo suelta."""
+        surface = self.window.surface
+        for kind, (x, y) in zip([f"ButtonPress-{button}"] + [f"B{button}-Motion"] * len(places), places):
+            surface.event_generate(f"<{kind}>", x=round(x), y=round(y))
+        surface.event_generate(f"<ButtonRelease-{button}>", x=round(places[-1][0]), y=round(places[-1][1]))
+        self.window.update()
+
+    def _spot(self, position: int) -> tuple[float, float]:
+        """El píxel en el que cae un hueso."""
+        self.window.update()
+        self.window._draw()
+        point = self.window.skeleton.origin(position)
+        return self.window._on_screen(point, self.window.surface.winfo_width(), self.window.surface.winfo_height())
+
+    def _chosen(self) -> tuple[int | None, tuple[str, ...]]:
+        """El hueso elegido y las filas marcadas en la lista."""
+        return self.window.bone_list.chosen, self.window.bone_list.tree.selection()
+
+    def test_a_click_chooses_the_nearest_bone_and_another_far_away_none(self) -> None:
+        self._show_boned(boned_square())
+        # Con los huesos ocultos, un clic no elige nada.
+        self.window.toggle_bones()
+        root, tip = self._spot(0), self._spot(1)
+        self.window.toggle_bones()
+        self._pointer(tip)
+        self.assertEqual(self._chosen(), (None, ()))
+        self.window.toggle_bones()
+        self.window.update()
+        # Entre los dos hay más de 20 píxeles: cada uno tiene su terreno.
+        self.assertGreater(math.dist(root, tip), 25)
+        self._pointer((tip[0] + 6, tip[1] - 6))
+        self.assertEqual(self._chosen(), (1, ("1",)))
+        self.assertEqual(self.window.bones.chosen, 1)
+        self._pointer((root[0] - 9, root[1]))
+        self.assertEqual(self._chosen(), (0, ("0",)))
+        self._pointer((root[0] - 12, root[1]))
+        self.assertEqual(self._chosen(), (None, ()))
+        self.assertEqual(self.window.bones.chosen, 0)
+
+    def test_dragging_turns_the_model_and_does_not_choose(self) -> None:
+        self._show_boned(boned_square())
+        self.window.toggle_bones()
+        x, y = self._spot(1)
+        yaw = self.window.yaw
+        # La mano que tiembla no gira el modelo ni estropea el clic.
+        self._pointer((x, y), (x + 2, y + 1), (x + 3, y))
+        self.assertEqual((self.window.yaw, self._chosen()[0]), (yaw, 1))
+        self._pointer((5, 5))
+        self.assertIsNone(self._chosen()[0])
+        # Volver al punto de partida no lo convierte en un clic.
+        self._pointer((x, y), (x + 3, y), (x + 40, y), (x, y))
+        self.assertEqual((self.window.yaw, self._chosen()[0]), (yaw, None))
+        self._pointer((x, y), (x + 40, y))
+        self.assertAlmostEqual(self.window.yaw, (yaw + 40 * viewer3d.ROTATE_SPEED) % 360)
+        self.assertIsNone(self._chosen()[0])
+        x, y = self._spot(1)
+        self._pointer((x, y), button=3)
+        self.assertIsNone(self._chosen()[0])
+
+    def test_of_the_bones_in_one_place_the_one_that_the_model_uses_is_chosen(self) -> None:
+        still = (0.0, 0.0, 0.0)
+        around = {"Over": (0.0, 0.0, 4.5), "Tip": still, "Under": still}
+        self._show_boned(boned_square(*(Node(name, number - 1, place, still) for number, (name, place) in enumerate(around.items()))))
+        self.window.toggle_bones()
+        self.window.bone_list.whole_check.invoke()
+        x, y = self._spot(1)
+        self.assertEqual(self._spot(0), self._spot(2))
+        self._pointer((x + 3, y))
+        self.assertEqual(self._chosen(), (1, ("1",)))
+        # Que lo use el modelo solo desempata: si otro está más cerca, es ese.
+        still = (0.0, 0.0, 0.0)
+        self._show_boned(boned_square(Node("Near", -1, (0.0, 0.0, 4.5), still), Node("Tip", 0, (0.0, 0.0, 0.04), still)))
+        near, tip = self._spot(0), self._spot(1)
+        self.assertTrue(4 < math.dist(near, tip) < viewer3d.PICK_DISTANCE)
+        self._pointer(near)
+        self.assertEqual(self._chosen(), (0, ("0",)))
+
+    def test_the_list_goes_to_the_bone_chosen_in_the_view(self) -> None:
+        chain = [Node(f"Bone_WithALongName_{number:02d}", number - 1, (-1.0, 0.0, 5.0) if not number else (0.03, 0.0, 0.0), (0.0, 0.0, 0.0)) for number in range(60)]
+        self._show_boned(boned_square(*chain, used=chain[-1].name))
+        self.window.toggle_bones()
+        tree = self.window.bone_list.tree
+        self.window.update()
+        tree.item("3", open=False)
+        self._pointer(self._spot(59))
+        chosen, rows = self._chosen()
+        self.assertGreater(chosen, 55)
+        # Se abre lo que estaba plegado y la fila queda a la vista, con su nombre.
+        self.assertTrue(tree.item("3", "open"))
+        self.assertTrue(tree.bbox(rows[0]))
+        first, last = (edge * tree.column("#0", "width") for edge in tree.xview())
+        left, right = self.window.bone_list._extent(chosen)
+        self.assertGreaterEqual(left, first - 1)
+        self.assertLessEqual(right, last + 1)
+
     def _bone_rows(self, parent: str = "") -> list[tuple[str, str]]:
         """Cada fila de la lista de huesos, de arriba abajo, con el nombre de su padre."""
         tree = self.window.bone_list.tree

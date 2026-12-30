@@ -64,6 +64,10 @@ DEFAULT_PITCH = 12.0
 #: Grados por píxel al girar y factor de la rueda por cada paso.
 ROTATE_SPEED = 0.4
 ZOOM_STEP = 0.85
+#: En píxeles: a partir de cuánto movimiento un clic pasa a ser un arrastre, y a
+#: qué distancia del puntero se busca un hueso.
+DRAG_START = 4
+PICK_DISTANCE = 10
 CHECKED, UNCHECKED = "☑", "☐"
 SOLID_COLOUR = (0.78, 0.78, 0.76)
 WIRE_COLOUR = (0.55, 0.85, 0.65)
@@ -174,6 +178,8 @@ class ModelWindow(tk.Toplevel):
         self.center = (0.0, 0.0, 0.0)
         self.pan = (0.0, 0.0)
         self._drag: tuple[int, int] | None = None
+        #: Si el ratón no se ha movido desde que se pulsó: aún puede ser un clic.
+        self._clicking = False
         self._redraw_pending: str | None = None
         self.info_var = tk.StringVar(self)
         self.renderer_var = tk.StringVar(self)
@@ -587,8 +593,12 @@ class ModelWindow(tk.Toplevel):
     def _start_drag(self, event) -> None:
         self.surface.focus_set()
         self._drag = (event.x, event.y)
+        self._clicking = True
 
-    def _end_drag(self, _event) -> None:
+    def _end_drag(self, event) -> None:
+        if self._clicking and event.num == 1:
+            self._pick(event.x, event.y)
+        self._clicking = False
         self._drag = None
 
     def _delta(self, event) -> tuple[int, int]:
@@ -597,6 +607,11 @@ class ModelWindow(tk.Toplevel):
         return event.x - start[0], event.y - start[1]
 
     def _rotate(self, event) -> None:
+        if self._clicking:
+            # Hasta que no se mueve de verdad no gira: al hacer clic, la mano tiembla.
+            if math.dist(self._drag, (event.x, event.y)) < DRAG_START:
+                return
+            self._clicking = False
         dx, dy = self._delta(event)
         self.yaw = (self.yaw + dx * ROTATE_SPEED) % 360
         self.pitch = max(-90.0, min(90.0, self.pitch + dy * ROTATE_SPEED))
@@ -615,6 +630,25 @@ class ModelWindow(tk.Toplevel):
         steps = event.delta / 120
         self.distance = max(self.radius * 0.02, min(self.radius * 60, self.distance * ZOOM_STEP**steps))
         self.redraw()
+
+    def _pick(self, x: int, y: int) -> None:
+        """Elige el hueso que se ve más cerca de ese píxel; si no hay ninguno a mano, ninguno."""
+        if not (self.show_bones and self.bones.data) or not self.context.make_current():
+            return
+        size = self.surface.winfo_width(), self.surface.winfo_height()
+        near: dict[int, float] = {}
+        for position in self.bone_list.visible:
+            spot = self._on_screen(self.skeleton.origin(position), *size)
+            if spot is not None and math.dist(spot, (x, y)) <= PICK_DISTANCE:
+                near[position] = math.dist(spot, (x, y))
+        if not near:
+            self.bone_list.choose(None)
+            return
+        # A menos de un píxel no se distinguen: es que están en el mismo punto, y se
+        # elige antes uno que use el modelo.
+        limit = min(near.values()) + 1.0
+        tied = [position for position, distance in near.items() if distance <= limit]
+        self.bone_list.choose(min(tied, key=lambda item: (item not in self.skeleton.used, near[item], item)))
 
     # Dibujo.
 

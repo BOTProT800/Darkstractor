@@ -58,6 +58,8 @@ class BoneList(ttk.Frame):
         horizontal.grid(row=2, column=0, sticky="ew")
         self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        #: La letra de las filas, para saber cuánto ocupan.
+        self._font = tkfont.nametofont(ttk.Style(self).lookup("Bones.Treeview", "font") or "TkDefaultFont", self)
 
     @property
     def visible(self) -> Collection[int]:
@@ -77,6 +79,23 @@ class BoneList(ttk.Frame):
         self.tree.yview_moveto(0)
         self.tree.xview_moveto(0)
 
+    def choose(self, position: int | None) -> None:
+        """Elige un hueso y lleva la lista hasta su fila; con ``None``, ninguno."""
+        if position is None:
+            self.tree.selection_set(())
+            return
+        row = str(position)
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        self.tree.see(row)
+        # `see` no mueve la lista de lado, y el nombre de un hueso hondo puede
+        # empezar fuera de lo que se ve.
+        left, right = self._extent(position)
+        width = self.tree.column("#0", "width")
+        start, end = (edge * width for edge in self.tree.xview())
+        if left < start or right > end:
+            self.tree.xview_moveto(left / width)
+
     def apply_language(self) -> None:
         """Cambia los textos; las filas, lo plegado y lo elegido siguen igual."""
         self.whole_check.configure(text=t("viewer.whole_skeleton"))
@@ -90,25 +109,24 @@ class BoneList(ttk.Frame):
         joints, visible = self.skeleton.joints, self.visible
         rows = [str(position) for position in range(len(joints)) if position not in visible]
         self.tree.delete(*filter(self.tree.exists, rows))
-        font = tkfont.nametofont(ttk.Style(self).lookup("Bones.Treeview", "font") or "TkDefaultFont", self)
         siblings: Counter[int] = Counter()
-        depths: list[int] = []
-        width = 0
-        for position, joint in enumerate(joints):
-            depths.append(depths[joint.parent] + 1 if joint.parent >= 0 else 0)
-            if position not in visible:
-                continue
-            name = joint.name or "—"
+        for position in sorted(visible):
+            joint = joints[position]
             if not self.tree.exists(str(position)):
                 self.tree.insert(
                     str(joint.parent) if joint.parent >= 0 else "", siblings[joint.parent], iid=str(position),
-                    text=name, open=True, tags=() if position in self.skeleton.used else ("other",),
+                    text=joint.name or "—", open=True, tags=() if position in self.skeleton.used else ("other",),
                 )
             siblings[joint.parent] += 1
-            width = max(width, INDENT * depths[position] + _ROW_MARGIN + font.measure(name))
         # Con ese ancho mínimo, lo que no quepa se ve con la barra horizontal.
+        width = max((self._extent(position)[1] for position in visible), default=0)
         self.tree.column("#0", width=width, minwidth=width)
         self.count_label.configure(text=t("viewer.bones", shown=len(visible), total=len(joints)))
+
+    def _extent(self, position: int) -> tuple[int, int]:
+        """Dónde empieza y dónde acaba una fila, en píxeles desde el borde izquierdo."""
+        left = INDENT * len(self.skeleton.above(position))
+        return left, left + _ROW_MARGIN + self._font.measure(self.skeleton.joints[position].name or "—")
 
     def _change_filter(self) -> None:
         self._fill()
