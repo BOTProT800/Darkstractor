@@ -65,9 +65,11 @@ OBP_TYPE_INFO: dict[int, tuple[str, str]] = {
 #: Identificador de los tipos que no están en la tabla.
 UNKNOWN_TYPE = re.compile(r"type-(\d+)")
 
+OBJECT_TYPE = 1
 MODEL_TYPE = 2
 MATERIAL_TYPE = 5
 TEXTURE_TYPE = 6
+ANIMATION_TYPE = 8
 
 #: Lo que se reserva por cada byte de un `.2` para el `.obj` que sale de él.
 #: Medido sobre los 7 622 modelos de media/, el texto ocupa de media 1,5 veces

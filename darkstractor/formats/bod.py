@@ -88,6 +88,9 @@ class BodDocument:
     root: dict
     #: Objetos por su identificador, para seguir una `BodRef`.
     objects: dict[int, dict]
+    #: Hash de 8 bytes con el que el archivo guarda cada cadena. Las animaciones
+    #: ``.anm`` nombran así los huesos que mueven.
+    hashes: dict[str, int]
 
     def resolve(self, value: object) -> object:
         """Devuelve el objeto al que apunta ``value`` si es una referencia."""
@@ -120,17 +123,18 @@ def read_bod(data: bytes) -> BodDocument:
         raise FormatError(
             t("error.bod_strings", found=len(parser.strings), declared=declared_strings)
         )
-    return BodDocument(root, parser.objects)
+    return BodDocument(root, parser.objects, parser.hashes)
 
 
 class _Parser:
-    __slots__ = ("data", "position", "strings", "objects")
+    __slots__ = ("data", "position", "strings", "objects", "hashes")
 
     def __init__(self, data: bytes, position: int) -> None:
         self.data = data
         self.position = position
         self.strings: list[str] = []
         self.objects: dict[int, dict] = {}
+        self.hashes: dict[str, int] = {}
 
     def _need(self, count: int) -> int:
         start = self.position
@@ -155,11 +159,12 @@ class _Parser:
     def string(self) -> str:
         flag = self.byte()
         if flag == 1:
-            self._need(8)
+            name_hash = struct.unpack_from("<Q", self.data, self._need(8))[0]
             length = struct.unpack_from("<H", self.data, self._need(2))[0]
             start = self._need(length)
             text = self.data[start : start + length].decode("utf-8", "replace")
             self.strings.append(text)
+            self.hashes.setdefault(text, name_hash)
             return text
         if flag == 0:
             index = self.u32()

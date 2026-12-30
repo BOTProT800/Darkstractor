@@ -7,13 +7,16 @@ import argparse
 import codecs
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import __version__
+from .clips import Clip, choose_named
 from .errors import DarkstractorError
-from .gui import DEFAULT_GAME
+from .export_glb import TEXTURE_MAX_SIDE, TEXTURE_SIDES, export_glbs, find_animations
+from .gui import DEFAULT_GAME, MODEL_KINDS
 from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_language, t
-from .settings import load_settings
+from .models import Archive, Entry
+from .settings import load_settings, parse_scale
 from .service import (
     ensure_free_space,
     estimate_output_bytes,
@@ -72,6 +75,12 @@ def member_line(kind: str, size: int, name: str) -> str:
     return f"{pad(kind_label(kind), 16)} {human_size(size):>10}  {name}"
 
 
+def clip_line(clip: Clip) -> str:
+    """Una fila de ``clips``: lo primero es el nombre, tal como lo pide ``--clips``."""
+    kind = f"  ({t('export.clips_additive')})" if clip.additive else ""
+    return f"{pad(clip.name, 44)} {clip.seconds:7.2f} s  {clip.folder}{kind}"
+
+
 def initial_language(argv: list[str] | None = None) -> str:
     """Idioma con el que se construye la CLI: ``--lang``, lo guardado o inglés.
 
@@ -85,6 +94,34 @@ def initial_language(argv: list[str] | None = None) -> str:
     if known.lang in SUPPORTED_LANGUAGES:
         return known.lang
     return resolve_language(load_settings().get("language"))
+
+
+def scale_argument(text: str) -> float:
+    scale = parse_scale(text)
+    if scale is None:
+        raise argparse.ArgumentTypeError(t("cli.bad_scale"))
+    return scale
+
+
+def find_models(archives: list[Archive], archive: str | None, package: str, name: str) -> list[Entry]:
+    """Los ``.2`` y ``.o3d`` de los paquetes que coinciden con los filtros."""
+    found: list[Entry] = []
+    for container in archives:
+        if archive and container.name.casefold() != archive.casefold():
+            continue
+        for entry in container.entries:
+            if entry.kind != "upak-segment" or package.casefold() not in entry.name.casefold():
+                continue
+            try:
+                members = list_obp_members(entry)
+            except DarkstractorError:
+                continue
+            found.extend(
+                member
+                for member in members
+                if member.kind in MODEL_KINDS and name.casefold() in PurePosixPath(member.name).name.casefold()
+            )
+    return found
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -114,6 +151,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=t("cli.skip_space_help"),
     )
+
+    glb = subparsers.add_parser("glb", help=t("cli.glb_help"))
+    glb.add_argument("--game", type=Path, default=DEFAULT_GAME)
+    glb.add_argument("--output", type=Path, required=True)
+    glb.add_argument("--archive", help=t("cli.archive_help"))
+    glb.add_argument("--filter", required=True, help=t("cli.glb_filter_help"))
+    glb.add_argument("--inner-filter", default="", help=t("cli.glb_inner_help"))
+    glb.add_argument("--scale", type=scale_argument, default=1.0, help=t("cli.scale_help"))
+    glb.add_argument(
+        "--texture-size",
+        type=int,
+        choices=TEXTURE_SIDES,
+        default=TEXTURE_MAX_SIDE,
+        help=t("cli.side_help", side=TEXTURE_MAX_SIDE),
+    )
+    glb.add_argument("--clips", action="append", metavar="NAME", help=t("cli.glb_clips_help"))
+    glb.add_argument("--overwrite", action="store_true")
+
+    clips = subparsers.add_parser("clips", help=t("cli.clips_help"))
+    clips.add_argument("--game", type=Path, default=DEFAULT_GAME)
+    clips.add_argument("--archive", help=t("cli.archive_help"))
+    clips.add_argument("--filter", required=True, help=t("cli.glb_filter_help"))
+    clips.add_argument("--inner-filter", default="", help=t("cli.clips_inner_help"))
 
     return parser
 
@@ -150,6 +210,39 @@ def main(argv: list[str] | None = None) -> int:
                         print(member_line(member.kind, member.size, member.name))
             if not found:
                 parser.error(t("cli.no_package"))
+            return 0
+
+        if args.command in ("glb", "clips"):
+            models = find_models(archives, args.archive, args.filter, args.inner_filter)
+            if not models:
+                parser.error(t("cli.no_models"))
+
+        if args.command == "clips":
+            found = False
+            for model in models:
+                clips = [clip for part in find_animations([model], archives) for clip, _size in part]
+                if clips:
+                    found = True
+                    print(f"[{model.name}]")
+                    print(*map(clip_line, clips), sep="\n")
+            if not found:
+                raise DarkstractorError(t("cli.no_clips"))
+            return 0
+
+        if args.command == "glb":
+            batch = export_glbs(
+                models,
+                archives,
+                args.output,
+                policy="overwrite" if args.overwrite else "rename",
+                scale=args.scale,
+                max_side=args.texture_size,
+                clips=choose_named(args.clips, archives) if args.clips else None,
+                log=print,
+            )
+            if batch.failed and not batch.written:
+                raise DarkstractorError(t("cli.glb_none", count=len(batch.failed)))
+            print(t("cli.done", count=len(batch.written)))
             return 0
 
         selected = []

@@ -478,32 +478,35 @@ def _decode_bc4_bc5(
     return bytes(rgb), None
 
 
-def to_png(image: DecodedImage, *, mode: str = "color") -> bytes:
-    """Convierte la imagen decodificada en un PNG que Tk puede cargar.
+def to_png(image: DecodedImage, *, mode: str = "color", compression: int = 1) -> bytes:
+    """Convierte la imagen decodificada en un PNG.
 
     ``mode`` elige qué se mira: ``color`` respeta el alfa, ``opaque`` lo
     ignora y ``alpha`` enseña el canal alfa como escala de grises. La
-    compresión va al mínimo porque el PNG solo vive en memoria.
+    compresión, de 0 a 9, va casi al mínimo porque el PNG de la vista previa
+    solo vive en memoria; el que se guarda en un archivo pide más.
     """
     width, height = image.width, image.height
     if mode == "alpha":
         if image.alpha is None:
             raise FormatError(t("error.dds_no_alpha"))
-        return _png(image.alpha, width, height, colour_type=0, sample_size=1)
+        return _png(image.alpha, width, height, colour_type=0, sample_size=1, compression=compression)
     if mode == "color" and image.alpha is not None:
         pixels = bytearray(width * height * 4)
         pixels[0::4] = image.rgb[0::3]
         pixels[1::4] = image.rgb[1::3]
         pixels[2::4] = image.rgb[2::3]
         pixels[3::4] = image.alpha
-        return _png(bytes(pixels), width, height, colour_type=6, sample_size=4)
-    return _png(image.rgb, width, height, colour_type=2, sample_size=3)
+        return _png(bytes(pixels), width, height, colour_type=6, sample_size=4, compression=compression)
+    return _png(image.rgb, width, height, colour_type=2, sample_size=3, compression=compression)
 
 
-def _png(pixels: bytes, width: int, height: int, *, colour_type: int, sample_size: int) -> bytes:
+def _png(
+    pixels: bytes, width: int, height: int, *, colour_type: int, sample_size: int, compression: int
+) -> bytes:
     stride = width * sample_size
-    # Cada fila va precedida por su byte de filtro, siempre 0: filtrar costaría
-    # más tiempo del que ahorra en un buffer que no se guarda.
+    # Cada fila va precedida por su byte de filtro, siempre 0: filtrar en
+    # Python costaría más tiempo que decodificar la textura.
     raw = b"".join(b"\x00" + pixels[y * stride : (y + 1) * stride] for y in range(height))
 
     def chunk(tag: bytes, body: bytes) -> bytes:
@@ -513,6 +516,6 @@ def _png(pixels: bytes, width: int, height: int, *, colour_type: int, sample_siz
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour_type, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(raw, 1))
+        + chunk(b"IDAT", zlib.compress(raw, compression))
         + chunk(b"IEND", b"")
     )

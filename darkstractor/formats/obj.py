@@ -27,16 +27,15 @@ número, y cada tramo de material lleva su ``usemtl``. Los valores no finitos
 from __future__ import annotations
 
 import array
-import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from threading import Event
 from typing import TextIO
 
 from .. import __version__
 from ..errors import CancelledError
 from ..i18n import t
-from .model import Model
+from .model import Model, finite
 
 #: Lo que no puede ir en un nombre de OBJ o MTL, que se separan por espacios.
 _UNSAFE_TOKEN = re.compile(r"[\s\x00-\x1f]+")
@@ -45,12 +44,6 @@ _UNSAFE_TOKEN = re.compile(r"[\s\x00-\x1f]+")
 def obj_token(text: str) -> str:
     """Nombre utilizable como palabra de OBJ: sin espacios ni controles."""
     return _UNSAFE_TOKEN.sub("_", text.strip()) or "sin_nombre"
-
-
-def _finite(values: Iterable[float]) -> list[float] | array.array:
-    if all(map(math.isfinite, values)):
-        return values
-    return [value if math.isfinite(value) else 0.0 for value in values]
 
 
 def write_obj(
@@ -79,11 +72,11 @@ def write_obj(
         stream.write(f"o {name}\ng {name}\n")
         if not count:
             continue
-        x, y, z = (_finite(submesh.positions.column(axis)[:count]) for axis in range(3))
+        x, y, z = (finite(submesh.positions.column(axis)[:count]) for axis in range(3))
         stream.write("".join("v %.7g %.7g %.7g\n" % (a, c, -b) for a, b, c in zip(x, y, z)))
-        u, v = (_finite(submesh.uvs.column(axis)[:count]) for axis in range(2))
+        u, v = (finite(submesh.uvs.column(axis)[:count]) for axis in range(2))
         stream.write("".join("vt %.7g %.7g\n" % (a, -b) for a, b in zip(u, v)))
-        x, y, z = (_finite(submesh.normals.column(axis)[:count]) for axis in range(3))
+        x, y, z = (finite(submesh.normals.column(axis)[:count]) for axis in range(3))
         stream.write("".join("vn %.7g %.7g %.7g\n" % (a, c, -b) for a, b, c in zip(x, y, z)))
 
         indices = array.array("H", submesh.indices)

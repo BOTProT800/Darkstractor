@@ -23,6 +23,9 @@ Glosario, para que un mismo término no cambie de un texto a otro:
     vista previa 预览 · visor 查看器 · cabecera 头部 · tabla 表
     bloque/chunk 数据块 · payload 数据区 · flujo 流 · banco de sonido 音频库
     desplazamiento 偏移 · firma 签名 · marcador 标记 · truncado 已截断
+    hueso 骨骼 · paleta de huesos 骨骼表 · pose de bind 绑定姿势
+    exportar 导出 · esqueleto 骨架 · nodo 节点 · escala 缩放比例
+    animación 动画 · pista 轨道 · curva 曲线 · fotograma 帧 · aditiva 叠加
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ MESSAGES: dict[str, str] = {
     "gui.back": "← 返回",
     "gui.open_package": "打开包",
     "gui.view": "查看",
+    "gui.export_glb": "导出 GLB…",
     "gui.filter": "筛选",
     "gui.split_internal": "拆分内部资源（DDS、.2、BMAT、O3D 等）",
     "gui.if_exists": "若已存在：",
@@ -73,10 +77,14 @@ MESSAGES: dict[str, str] = {
     "status.processing": "正在处理 {count:,} 个条目…",
     "status.cancelling": "正在取消，当前数据块完成后停止…",
     "status.cancelled": "提取已取消",
+    "status.exporting": "正在导出为 GLB…",
+    "status.export_progress": "{percent:.1f}%  •  {name}（第 {number} 个，共 {total} 个）",
+    "status.export_done": "导出完成",
+    "status.export_cancelled": "导出已取消",
     "status.preview": "{name}：{label}，{width}x{height}",
     "status.preview_failed": "无法打开预览",
     "status.model": "{name}：{parts} 个部件，{vertices:,} 个顶点，{triangles:,} 个三角形",
-    "status.gl_unavailable": "OpenGL 不可用：请提取该模型以获取其 .obj 文件",
+    "status.gl_unavailable": "OpenGL 不可用：请将该模型导出为 GLB，在其他程序中查看",
     "status.error": "操作因出错而终止",
     # Diálogos.
     "dialog.select_viewable": "请从列表中选择一个纹理、模型或对象。",
@@ -87,16 +95,23 @@ MESSAGES: dict[str, str] = {
     "dialog.gl_unavailable": (
         "无法在此计算机上启动 OpenGL，因此无法在这里显示该模型。\n\n"
         "{error}\n\n"
-        "请改为提取它：每个 .2 文件旁都会写出一个 .obj 文件，"
-        "可在 Blender 或其他任何 3D 软件中打开。"
+        "请改为将其导出为 GLB：该文件可在 Blender 或其他任何 3D 软件中打开。"
     ),
     "dialog.select_package": "请选择一个 UPAK 包以打开它。",
     "dialog.no_table_title": "包没有内部表",
     "dialog.no_table": "此段没有可拆分的 Deathinitive 表。\n\n{error}",
     "dialog.select_files": "请从列表中选择一个或多个文件。",
+    "dialog.select_models": (
+        "请选择一个或多个 .2 模型或 .o3d 对象。\n\n"
+        "它们位于包内：请先打开一个包，再在其中选择。"
+    ),
     "dialog.confirm_title": "确认提取",
     "dialog.confirm": "将处理 {count:,} 个条目（压缩大小 {size}）。\n\n是否继续？",
     "dialog.files_written": "{message}。\n\n已写入文件：{count} 个",
+    "dialog.export_failed": (
+        "{message}。\n\n"
+        "已写入文件：{count}\n未导出：{failed}。原因见日志。"
+    ),
     # Vista previa.
     "preview.title": "预览",
     "preview.title_named": "预览 — {name}",
@@ -134,6 +149,27 @@ MESSAGES: dict[str, str] = {
     ),
     "viewer.missing": "{count} 个部件位于其他包中，未显示",
     "viewer.renderer": "OpenGL 渲染器：{renderer}",
+    # Diálogo de exportación a GLB.
+    "export.title": "导出为 GLB",
+    "export.count": "{count:,} 个模型",
+    "export.output": "输出目录：{path}",
+    "export.scale": "缩放比例",
+    "export.scale_hint": "1 表示保留游戏单位，其他程序会将其视为米。设为 0.03 时，Death 身高接近 2 米。",
+    "export.bad_scale": "缩放比例必须是大于 0 的数字。",
+    "export.side": "纹理最大边长",
+    "export.side_hint": "一张 2048 px 的纹理约需三秒，4096 px 的则超过十秒。",
+    "export.clips": "动画",
+    "export.clips_time": "时长",
+    "export.clips_all": "全选",
+    "export.clips_none": "全不选",
+    "export.clips_additive": "叠加",
+    "export.clips_searching": "正在查找适用的动画…  {count:,}",
+    "export.clips_found": "{count:,} 个适用",
+    "export.clips_empty": "没有适用的动画",
+    "export.clips_failed": "无法查找动画：{error}",
+    "export.clips_chosen": "已选 {count:,} 个，约增加 {size}",
+    "export.clips_nothing": "未选择动画：导出时不含动画",
+    "export.start": "导出",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "模型",
     "kind.lighting": "光照",
@@ -160,6 +196,18 @@ MESSAGES: dict[str, str] = {
     "log.model_exported": "模型 {name}：{submeshes} 个子网格，{vertices:,} 个顶点，{triangles:,} 个三角形",
     "log.model_unreadable": "模型 {name} 未转换为 OBJ：{error}",
     "log.materials_unreadable": "无法读取该包的材质：{error}",
+    "log.glb_exporting": "正在将 {name} 导出为 GLB",
+    "log.glb_rigged": "GLB {name}：使用 {rig} 的骨架（{joints} 个节点），{textured} / {materials} 个材质有纹理，{size}",
+    "log.glb_static": "GLB {name}：{textured} / {materials} 个材质有纹理，{size}",
+    "log.glb_loose_bones": "未找到 {name} 的骨架：其 {count} 根骨骼导出后没有层级",
+    "log.glb_missing": "{name} 使用了其他包中的 {count} 个部件，这些部件不会导出",
+    "log.glb_loose_parts": "{name} 有 {count} 个部件所在的节点不属于任何骨架：导出后位于原点",
+    "log.glb_covered": "{name} 不再重复导出：同名的 .o3d 已完整包含它",
+    "log.glb_clips": "{name} 包含 {count:,} 个动画",
+    "log.glb_no_clips": "{name} 不含动画：所请求的动画都不适用于它",
+    "log.glb_loose_tracks": "{name} 的动画中有 {count:,} 条轨道控制其骨架中没有的节点，已忽略",
+    "log.glb_failed": "{name} 未导出：{error}",
+    "log.glb_ignored": "所选条目中有 {count} 个既不是模型也不是对象，不会导出",
     "log.extracted": "已提取：{name}",
     "log.extracted_size": "已提取：{name}（{size}）",
     "log.extracted_stream": "已提取 {name}：{size}",
@@ -186,6 +234,7 @@ MESSAGES: dict[str, str] = {
     "error.chunk_size": "{name} 的数据块实际为 {got} 字节，声明为 {expected} 字节",
     "error.read_cancelled": "读取已取消",
     "error.extraction_cancelled": "提取已取消",
+    "error.export_cancelled": "导出已取消",
     "error.zgfx_incomplete": "ZGFX 不完整：已解压 {written} 字节，预期 {declared} 字节",
     "error.bank_truncated": "音频库 {name} 已截断",
     "error.mixed_obp": "混合了不同 OBP 包的成员",
@@ -257,6 +306,14 @@ MESSAGES: dict[str, str] = {
     "error.bod_object_flag": "0x{offset:x} 处有未知的 BOD 对象标记 0x{flag:02x}",
     "error.bod_container_flag": "0x{offset:x} 处有未知的 BOD 容器标记 0x{flag:02x}",
     "error.bod_type": "0x{offset:x} 处有未知的 BOD 值类型 0x{kind:02x}",
+    # Errores de animaciones .anm.
+    "error.anm_signature": "文件不是以 ANM 签名开头",
+    "error.anm_version": "不支持版本为 {version}、字节序为 {order} 的动画",
+    "error.anm_header": "动画头部不一致",
+    "error.anm_flags": "0x{offset:x} 处的轨道标记 0x{flags:02x} 未知",
+    "error.anm_curve": "0x{offset:x} 处的动画曲线不一致",
+    "error.anm_times": "0x{offset:x} 处的动画曲线有重复的帧",
+    "error.anm_truncated": "动画在 0x{offset:x} 处已截断",
     # Errores de modelos .2.
     "error.model_header": "模型头部不一致",
     "error.model_header_end": "模型头部的结束位置与其几何数据的起始位置不符",
@@ -265,6 +322,8 @@ MESSAGES: dict[str, str] = {
     "error.model_block": "几何数据块 {index} 与其头部不符",
     "error.model_index_width": "{width} 字节的索引，不受支持",
     "error.model_index_range": "子网格 {index} 中有超出其顶点范围的索引",
+    "error.model_bone_range": "子网格 {index} 有顶点绑定到其骨骼表之外的骨骼",
+    "error.model_bind": "骨骼 {name} 的绑定姿势无法求逆",
     "error.model_truncated": "模型在 0x{offset:x} 处截断",
     "error.model_name": "模型中 0x{offset:x} 处的名称不以其标记开头",
     "error.object_without_meshes": "{name} 在其包中没有可绘制的网格（{count} 个位于其他包中）",
@@ -285,6 +344,18 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "只提取包含此文本的内部成员",
     "cli.raw_help": "不解压 OBP 段",
     "cli.skip_space_help": "不检查可用空间直接提取（空间预估偏保守）",
+    "cli.glb_help": "将模型和对象导出为 GLB，包含骨架、纹理和动画",
+    "cli.glb_filter_help": "包路径中包含的文本",
+    "cli.glb_inner_help": "只导出名称中包含此文本的 .2 和 .o3d",
+    "cli.glb_clips_help": "添加适用于模型且名称与此相符的动画；可使用 * 和 ?，可重复指定（名称由 clips 列出）",
+    "cli.clips_help": "显示适用于每个模型或对象的动画",
+    "cli.clips_inner_help": "只查看名称中包含此文本的 .2 和 .o3d",
+    "cli.no_clips": "没有适用于这些模型的动画",
+    "cli.scale_help": "游戏单位乘以的数字（默认为 1）",
+    "cli.side_help": "纹理的最大边长，单位为像素（默认为 {side}）",
+    "cli.bad_scale": "缩放比例必须是大于 0 的数字",
+    "cli.no_models": "没有与筛选条件匹配的 .2 或 .o3d",
+    "cli.glb_none": "没有模型能够导出（{count} 个失败）",
     "cli.no_package": "没有与筛选条件匹配的包",
     "cli.no_entry": "没有与筛选条件匹配的条目",
     "cli.no_inner": "没有与 --inner-filter 匹配的内部资源",

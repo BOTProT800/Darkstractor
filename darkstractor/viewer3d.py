@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import math
 import tkinter as tk
+from collections.abc import Callable
 from tkinter import ttk
 
 from . import gl
@@ -53,7 +54,7 @@ WIRE_COLOUR = (0.55, 0.85, 0.65)
 class ModelWindow(tk.Toplevel):
     """Visor de un modelo. Se reutiliza para los siguientes que se abran."""
 
-    def __init__(self, master: tk.Misc) -> None:
+    def __init__(self, master: tk.Misc, *, on_export: Callable[[], None] | None = None) -> None:
         super().__init__(master)
         self.geometry("1080x720")
         self.minsize(560, 380)
@@ -92,6 +93,10 @@ class ModelWindow(tk.Toplevel):
         self.mode_button.pack(side="left", padx=(8, 0))
         self.texture_button = ttk.Button(bar, command=self.toggle_textures)
         self.texture_button.pack(side="left", padx=(8, 0))
+        # Exporta el modelo entero, aunque aquí se hayan ocultado piezas.
+        self.export_button = ttk.Button(bar, command=on_export or (lambda: None))
+        if on_export is not None:
+            self.export_button.pack(side="left", padx=(8, 0))
         self.hint_label = ttk.Label(bar, background="#1a1e24", foreground="#9299a6")
         self.hint_label.pack(side="right")
 
@@ -151,12 +156,16 @@ class ModelWindow(tk.Toplevel):
         self.texture_button.configure(
             text=t("viewer.hide_textures" if self.show_textures else "viewer.show_textures")
         )
+        self.export_button.configure(text=t("gui.export_glb"))
         self.hint_label.configure(text=t("viewer.hint"))
         self.parts_label.configure(text=t("viewer.parts"))
         self.parts.heading("#0", text=t("viewer.col_part"))
         self.parts.heading("vertices", text=t("viewer.col_vertices"))
         self.parts.heading("triangles", text=t("viewer.col_triangles"))
         self._update_info()
+
+    def set_export_enabled(self, enabled: bool) -> None:
+        self.export_button.configure(state="normal" if enabled else "disabled")
 
     def _update_title(self) -> None:
         name = self.scene.name if self.scene else ""

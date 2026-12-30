@@ -13,9 +13,57 @@ of the tree at commit `839467e`.
 
 ### Added
 
+- Export of `.2` models and `.o3d` objects to GLB (binary glTF 2.0), with the **Export GLB…**
+  button of the file list and of the 3D viewer, or with the new `glb` subcommand. Each file holds
+  the mesh with its normals and UVs, the skeleton with its weights, and the textures. The writer
+  is pure Python and adds no dependency.
+- The skeleton of a model is found by its bones, in its own package or in those under
+  `characters/`: 737 of the 738 models with bones have one that holds them all. At rest every
+  vertex stays within 0.11 game units of where the `.2` puts it, except in five models, where it
+  reaches 0.62.
+- An `.o3d` is exported as the viewer draws it, each static piece on its node, which the OBJ of a
+  `.2` cannot do. The node can be in the skeleton of another file: the blades of a scythe hang from
+  a bone of Death, and a construct is up to 280 pieces without a single node of its own. It comes
+  out with the skeleton they hang from, ready to be animated.
+- The GLB carries the colour texture and the normal map of each material as PNG. Alpha cuts holes
+  only where it is a mask (hair, capes, cloth), and cloth, feathers and awnings are visible from
+  both sides, as their material says. Normal maps are turned from the Direct3D convention of the
+  game to the one of glTF.
+- A small window asks for the scale and the largest texture size before exporting, and remembers
+  them. On the command line they are `--scale` and `--texture-size`.
+- GLB files carry the animations you choose. The export window lists the ones that fit the model,
+  by package, with a filter and the size they will add; on the command line, the new `clips`
+  subcommand lists them and `glb --clips NAME` adds them, with `*` and `?` as wildcards. They are
+  found by the lengths of the bones, which tells apart skeletons that share the same bone names. An
+  animation with two actors, such as Death opening a chest, is listed for both.
+- A reader for the `.anm` animations of the game: turns, positions and scales, in pure Python. The
+  keys go into the GLB as they are, without resampling, and what the character advances is kept in
+  its `Node Motion` bone. Objects without bones, such as doors and chests, move too, and the
+  additive animations come out laid over the rest pose.
+- With animations, a weapon also carries the bones it hangs from, so that it follows the hand of
+  Death. At rest every model stays where it was.
+- Several models can be exported at once: one that fails is reported in the log and does not stop
+  the rest, and a `.2` that its `.o3d` already carries whole is not exported twice.
 - Each release on GitHub now shows Darkstractor's license, which until now only the repository
   page did: the notes end with a License section that names the MIT License and links to its
   text, and `LICENSE.txt` is attached next to `Darkstractor.exe`.
+
+### Changed
+
+- The buttons above the file list are only as wide as their text, so the filter keeps its place in
+  the narrowest window now that there is one more.
+- When OpenGL is not available, the viewer suggests exporting the model to GLB instead of
+  extracting it to get its OBJ.
+
+### Fixed
+
+- After pressing **Cancel**, the status line keeps saying that the operation is being cancelled.
+  The progress text used to cover it at once.
+- After opening a package, the status line keeps saying how many resources it holds. A refresh of
+  the list used to cover it a moment later.
+- The 3D viewer assembles the objects whose pieces hang from the skeleton of another file, which it
+  used to pile up at the origin: the constructs, the double scythes, the claws and the gauntlets
+  among them, 184 in all. The first one takes about two seconds more to open.
 
 ## [0.6.0] - 2026-12-17
 

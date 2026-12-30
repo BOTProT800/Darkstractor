@@ -3,23 +3,33 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import copy
 import io
+import itertools
+import json
+import math
 import os
 import re
 import string
 import struct
 import shutil
 import sys
+import threading
+import time
 import tkinter as tk
 import unittest
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from tkinter import font as tkfont
 from unittest import mock
 
 from darkstractor import cli
-from darkstractor.errors import DarkstractorError, FormatError
+from darkstractor.clips import choose_among, choose_named, find_clips, make_puppet, package_clips, unique_names
+from darkstractor.errors import CancelledError, DarkstractorError, FormatError
+from darkstractor.export_dialog import ExportDialog
 from darkstractor.fonts import FONT_SETS, LATIN, UiFonts, font_set
 from darkstractor.formats import dds
 from darkstractor.i18n import (
@@ -32,19 +42,37 @@ from darkstractor.i18n import (
     t,
 )
 from darkstractor.locales import en, es, zh_hans
+from darkstractor.formats.anm import Curve, compose, parse_anm, read_outline
 from darkstractor.formats.bnk import parse_bank_media
 from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
-from darkstractor.formats.material import diffuse_texture, texture_parameters
+from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.formats.object3d import column_major, node_transforms, transform_point, visuals
+from darkstractor.export_glb import export_glb, export_glbs, find_animations, gltf_normal_map, place_parts
+from darkstractor.formats.object3d import (
+    IDENTITY,
+    Node,
+    column_major,
+    decompose,
+    invert,
+    multiply,
+    multiply_quaternions,
+    node_matrix,
+    node_quaternion,
+    node_transforms,
+    skeleton_nodes,
+    transform_point,
+    visuals,
+)
+from darkstractor.rigs import Rig, build_skeleton, choose_rig
 from darkstractor import gl
 from darkstractor.gl import GLUnavailable
 from darkstractor.scene import load_scene, scene_from_model
 from darkstractor.textures import (
     TextureOptions,
     TextureSet,
+    find_textures,
     load_textures,
     prepare_texture,
     uses_cutout,
@@ -58,7 +86,7 @@ from darkstractor.formats.zlib_stream import (
     find_next_stream,
 )
 from darkstractor.models import Archive, Entry
-from darkstractor.settings import load_settings, resolve_collision, save_settings
+from darkstractor.settings import load_settings, parse_scale, resolve_collision, save_settings
 from darkstractor.service import (
     destination_for,
     estimate_output_bytes,
@@ -596,6 +624,20 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(junk=junk):
                 self.assertEqual(resolve_collision(junk), "rename")
 
+    def test_a_scale_is_any_positive_number_with_point_or_comma(self) -> None:
+        for value, expected in (("0,03", 0.03), (" 2.5 ", 2.5), (1, 1.0), (0.5, 0.5)):
+            with self.subTest(value=value):
+                self.assertEqual(parse_scale(value), expected)
+        for junk in ("", "abc", "0", "-1", "nan", "inf", "1,2,3", True, None, [1]):
+            with self.subTest(junk=junk):
+                self.assertIsNone(parse_scale(junk))
+
+    def test_the_glb_options_survive_and_junk_goes_back_to_normal(self) -> None:
+        save_settings({"glb_scale": 0.03, "glb_texture_side": 512}, self.config)
+        self.assertEqual(load_settings(self.config), {"glb_scale": 0.03, "glb_texture_side": 512})
+        self.config.write_text('{"glb_scale": "x", "glb_texture_side": 777}', encoding="utf-8")
+        self.assertEqual(load_settings(self.config), {"glb_scale": 1.0, "glb_texture_side": 2048})
+
     def test_a_missing_file_is_not_an_error(self) -> None:
         self.assertEqual(load_settings(SCRATCH / "no_existe.json"), {})
 
@@ -891,7 +933,7 @@ def placeholders(template: str) -> set[tuple[str, str, str | None]]:
 
 #: Una clave del catálogo escrita como literal en el código.
 KEY_LITERAL = re.compile(
-    r"""["']((?:binary|cli|dds|dialog|error|gui|kind|log|note|preview|status|summary|viewer)\.[a-z0-9_]+)["']"""
+    r"""["']((?:binary|cli|dds|dialog|error|export|gui|kind|log|note|preview|status|summary|viewer)\.[a-z0-9_]+)["']"""
 )
 
 
@@ -1249,6 +1291,11 @@ class BodMap(dict):
     """Diccionario que se escribe como contenedor con claves (tipo 09, 01)."""
 
 
+def bod_hash(text: str) -> int:
+    """Un hash cualquiera de 8 bytes: el del juego no se conoce."""
+    return zlib.crc32(text.encode("utf-8")) << 32 | len(text)
+
+
 def make_bod(root: BodObject, *, declared_strings: int | None = None) -> bytes:
     """Serializa un árbol BOD como lo hace el juego, con sus cadenas internadas."""
     strings: list[str] = []
@@ -1261,7 +1308,7 @@ def make_bod(root: BodObject, *, declared_strings: int | None = None) -> bytes:
             return
         strings.append(text)
         raw = text.encode("utf-8")
-        body.extend(b"\x01" + bytes(8) + struct.pack("<H", len(raw)) + raw)
+        body.extend(b"\x01" + struct.pack("<QH", bod_hash(text), len(raw)) + raw)
 
     def obj(item: BodObject) -> None:
         body.append(1)
@@ -1331,6 +1378,11 @@ def sample_material() -> BodObject:
 
 
 class BodTests(LanguageMixin, unittest.TestCase):
+    def test_keeps_the_hash_of_each_string(self) -> None:
+        hashes = read_bod(make_bod(sample_material())).hashes
+        self.assertEqual(hashes["Base_MaskA01"], bod_hash("Base_MaskA01"))
+        self.assertEqual(hashes["DiffuseMap1"], bod_hash("DiffuseMap1"))
+
     def test_reads_a_material_into_a_dict(self) -> None:
         tree = parse_bod(make_bod(sample_material()))
         self.assertEqual(tree[CLASS_KEY], "Material")
@@ -1416,8 +1468,12 @@ def make_submesh(
     extra: int = 0,
     vertex_format: int | None = None,
     index_width: int = 2,
+    binds: dict[str, tuple[float, ...]] | None = None,
+    influences: list[tuple[tuple[float, ...], tuple[int, ...]]] | None = None,
 ) -> dict[str, object]:
     return {
+        "binds": binds or {},
+        "influences": influences,
         "skinned": skinned,
         "positions": positions,
         "indices": indices,
@@ -1457,8 +1513,9 @@ def make_model(submeshes: list[dict[str, object]], *, geometry_shift: int = 0) -
                 block += struct.pack("<4f", *position, 1.0)
                 block += struct.pack("<4f", *normal, normal[2])
                 block += struct.pack("<4f", 1.0, 0.0, 0.0, 1.0)
-            block += struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) * vertices
-            block += bytes(4 * vertices)
+            influences = spec["influences"] or [((1.0, 0.0, 0.0, 0.0), (0, 0, 0, 0))] * vertices
+            block += b"".join(struct.pack("<4f", *weights) for weights, _joints in influences)
+            block += b"".join(bytes(joints) for _weights, joints in influences)
         else:
             for position in positions:
                 block += struct.pack("<3f", *position)
@@ -1479,7 +1536,7 @@ def make_model(submeshes: list[dict[str, object]], *, geometry_shift: int = 0) -
         records += struct.pack("<5I", vertices, spec["format"], cursor + 8, first, second)
         records += struct.pack("<6f", -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
         for name, global_index in bones:
-            records += bod_name(name) + struct.pack("<16f", *range(16)) + struct.pack("<I", global_index)
+            records += bod_name(name) + struct.pack("<16f", *spec["binds"].get(name, range(16))) + struct.pack("<I", global_index)
         records += bod_name(spec["material"])
         part = 0 if spec["skinned"] else -1
         records += struct.pack("<6i", part, 0, vertices, 0, len(spec["indices"]), 0)
@@ -1578,6 +1635,18 @@ class ModelTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(model.submeshes[2].bones, [0, 2])
         self.assertEqual(model.bones[0].inverse_bind, tuple(float(value) for value in range(16)))
 
+    def test_weights_and_joints_come_with_each_skinned_vertex(self) -> None:
+        influences = [((0.75, 0.25, 0.0, 0.0), (1, 0, 0, 0))] * 4
+        spec = dict(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, bones=(("Bone_Head", 208), ("Bone_Jaw", 209)))
+        submesh = parse_model(make_model([make_submesh(**spec, influences=influences)])).submeshes[0]
+        self.assertEqual([list(submesh.weights.column(slot)) for slot in range(2)], [[0.75] * 4, [0.25] * 4])
+        self.assertEqual(submesh.joints, bytes((1, 0, 0, 0)) * 4)
+        static = parse_model(self._sample()).submeshes[1]
+        self.assertEqual((static.weights, static.joints), (None, b""))
+        outside = make_model([make_submesh(**spec, influences=[((1.0, 0.0, 0.0, 0.0), (2, 0, 0, 0))] * 4)])
+        with self.assertRaises(FormatError):
+            parse_model(outside)
+
     def test_bounds_come_from_the_vertices(self) -> None:
         model = parse_model(self._sample())
         self.assertEqual(model.submeshes[0].bounds(), (-1.0, -1.0, 5.0, 1.0, 1.0, 5.0))
@@ -1640,6 +1709,24 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(diffuse_texture(tree), "layer_two")
         self.assertIsNone(diffuse_texture({"Parameters": {}}))
         self.assertIsNone(diffuse_texture({}))
+
+    def test_finds_the_normal_map_but_not_the_detail_one(self) -> None:
+        def material(**textures: str) -> dict:
+            parameters = {name: BodObject("TextureParameter", Value=value) for name, value in textures.items()}
+            return parse_bod(make_bod(BodObject("Material", Parameters=BodMap(parameters))))
+
+        self.assertEqual(normal_texture(parse_bod(make_bod(sample_material()))), "base_mask_norm")
+        self.assertEqual(normal_texture(material(NormalMap="old", NormalMap1="first")), "first")
+        self.assertEqual(normal_texture(material(NormalMap="old")), "old")
+        self.assertIsNone(normal_texture(material(NormalDetail="grain")))
+        self.assertIsNone(normal_texture({}))
+
+    def test_two_sides_come_from_the_shader_or_from_the_cull_mode(self) -> None:
+        self.assertTrue(is_two_sided({"ShaderName": "d2_character_2Sided"}))
+        self.assertTrue(is_two_sided({"ShaderName": "d2_character", "CullMode": 0}))
+        self.assertFalse(is_two_sided({"ShaderName": "d2_character", "CullMode": 1}))
+        self.assertFalse(is_two_sided({"ShaderName": "d2_character"}))
+        self.assertFalse(is_two_sided({}))
 
 
 class ObjExportTests(unittest.TestCase):
@@ -1810,7 +1897,7 @@ def statue_model() -> bytes:
 
 class Object3DTests(unittest.TestCase):
     def test_nodes_rotate_x_then_y_then_z_and_add_their_parent(self) -> None:
-        nodes = node_transforms(parse_bod(make_bod(sample_object())))
+        nodes = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object()))))
         self.assertEqual(sorted(nodes), ["Arm", "Root"])
         # 90° sobre Z lleva +X a +Y; luego se suman las dos posiciones.
         point = transform_point(nodes["Arm"], (1.0, 0.0, 0.0))
@@ -1819,7 +1906,7 @@ class Object3DTests(unittest.TestCase):
 
     def test_the_rotation_order_is_z_y_x(self) -> None:
         # Con X primero: +Y gira a +Z con X=90 y después Z=90 no lo mueve.
-        nodes = node_transforms(parse_bod(make_bod(sample_object(rotation=[90.0, 0.0, 90.0]))))
+        nodes = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object(rotation=[90.0, 0.0, 90.0])))))
         point = transform_point(nodes["Arm"], (0.0, 1.0, 0.0))
         for got, expected in zip(point, (10.0, 0.0, 6.0)):
             self.assertAlmostEqual(got, expected, places=5)
@@ -1836,8 +1923,1707 @@ class Object3DTests(unittest.TestCase):
         )
 
     def test_column_major_is_what_opengl_expects(self) -> None:
-        matrix = node_transforms(parse_bod(make_bod(sample_object())))["Root"]
+        matrix = node_transforms(skeleton_nodes(parse_bod(make_bod(sample_object()))))["Root"]
         self.assertEqual(column_major(matrix)[12:15], (10.0, 0.0, 0.0))
+
+
+    def test_the_tree_is_listed_with_parents_before_children(self) -> None:
+        document = read_bod(make_bod(sample_object()))
+        root, arm = skeleton_nodes(document.root, document.hashes)
+        self.assertEqual((root.name, root.parent, root.position), ("Root", -1, (10.0, 0.0, 0.0)))
+        self.assertEqual((arm.name, arm.parent, arm.rotation), ("Arm", 0, (0.0, 0.0, 90.0)))
+        self.assertEqual((root.name_hash, arm.name_hash), (bod_hash("Root"), bod_hash("Arm")))
+        self.assertEqual(skeleton_nodes({}), [])
+
+    def test_the_quaternion_turns_like_the_matrix(self) -> None:
+        for rotation in ((0.0, 0.0, 0.0), (30.0, -50.0, 70.0), (180.0, 0.0, 0.0), (0.0, 180.0, 0.0), (10.0, 0.0, 180.0)):
+            with self.subTest(rotation=rotation):
+                node = Node("n", -1, (1.0, 2.0, 3.0), rotation)
+                position, turn, scale = decompose(node_matrix(node))
+                self.assertEqual((position, scale), ((1.0, 2.0, 3.0), (1.0, 1.0, 1.0)))
+                # Un cuaternión y su opuesto son el mismo giro.
+                self.assertAlmostEqual(abs(sum(a * b for a, b in zip(turn, node_quaternion(node)))), 1.0, places=9)
+
+    def test_a_mirrored_matrix_keeps_its_mirror_as_a_scale(self) -> None:
+        turned = node_matrix(Node("n", -1, (1.0, 2.0, 3.0), (30.0, -50.0, 70.0)))
+        mirrored = tuple(tuple(-value if column < 3 else value for column, value in enumerate(row)) for row in turned[:3])
+        position, turn, scale = decompose((*mirrored, IDENTITY[3]))
+        self.assertEqual((position, scale), ((1.0, 2.0, 3.0), (-1.0, -1.0, -1.0)))
+        for got, expected in zip(turn, decompose(turned)[1]):
+            self.assertAlmostEqual(got, expected)
+
+    def test_the_inverse_undoes_the_matrix(self) -> None:
+        matrix = node_matrix(Node("n", -1, (10.0, -20.0, 30.0), (30.0, -50.0, 70.0)))
+        for row, expected in zip(multiply(invert(matrix), matrix), IDENTITY):
+            for got, wanted in zip(row, expected):
+                self.assertAlmostEqual(got, wanted)
+
+
+def read_glb(data: bytes) -> tuple[dict, bytes]:
+    """El JSON y los datos de un GLB, comprobando cabecera, tamaños y alineación."""
+    magic, version, total = struct.unpack_from("<4sII", data, 0)
+    assert (magic, version, total) == (b"glTF", 2, len(data)), (magic, version, total, len(data))
+    size, kind = struct.unpack_from("<I4s", data, 12)
+    assert kind == b"JSON" and size % 4 == 0
+    document = json.loads(data[20 : 20 + size])
+    binary = data[20 + size :]
+    if binary:
+        length, kind = struct.unpack_from("<I4s", binary, 0)
+        assert kind == b"BIN\0" and length == len(binary) - 8 == document["buffers"][0]["byteLength"]
+    return document, binary[8:]
+
+
+def glb_accessor(glb: tuple[dict, bytes], index: int) -> list[tuple]:
+    """Los elementos de un accessor, cada uno como tupla."""
+    document, binary = glb
+    accessor = document["accessors"][index]
+    view = document["bufferViews"][accessor["bufferView"]]
+    letter = {5121: "B", 5123: "H", 5125: "I", 5126: "f"}[accessor["componentType"]]
+    width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[accessor["type"]]
+    size = struct.calcsize(f"<{width}{letter}")
+    # Las curvas de una animación comparten tramo; todo lo demás tiene el suyo.
+    start, length = accessor.get("byteOffset", 0), size * accessor["count"]
+    assert view["byteOffset"] % 4 == 0 and start % 4 == 0 and start + length <= view["byteLength"]
+    assert "byteOffset" in accessor or length == view["byteLength"]
+    return [struct.unpack_from(f"<{width}{letter}", binary, view["byteOffset"] + start + size * item) for item in range(accessor["count"])]
+
+
+def glb_worlds(document: dict) -> dict[str, tuple]:
+    """La matriz de cada nodo por su nombre, calculada como manda glTF."""
+    found: dict[str, tuple] = {}
+
+    def visit(index: int, above: tuple) -> None:
+        node = document["nodes"][index]
+        x, y, z, w = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
+        scale = node.get("scale", (1.0, 1.0, 1.0))
+        turn = (
+            (1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+            (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+            (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)),
+        )
+        move = node.get("translation", (0.0, 0.0, 0.0))
+        local = (*((*(a * b for a, b in zip(row, scale)), move[axis]) for axis, row in enumerate(turn)), IDENTITY[3])
+        world = multiply(above, local)
+        found[node["name"]] = world
+        for child in node.get("children", ()):
+            visit(child, world)
+
+    for index in document["scenes"][0]["nodes"]:
+        visit(index, IDENTITY)
+    return found
+
+
+def glb_points(glb: tuple[dict, bytes], name: str) -> list[tuple[float, ...]]:
+    """Dónde acaba cada vértice de un nodo con malla, ya deformado por sus huesos."""
+    document, _binary = glb
+    worlds = glb_worlds(document)
+    node = next(item for item in document["nodes"] if item["name"] == name and "mesh" in item)
+    attributes = document["meshes"][node["mesh"]]["primitives"][0]["attributes"]
+    points = glb_accessor(glb, attributes["POSITION"])
+    if "skin" not in node:
+        return [transform_point(worlds[name], point) for point in points]
+    skin = document["skins"][node["skin"]]
+    matrices = []
+    for joint, values in zip(skin["joints"], glb_accessor(glb, skin["inverseBindMatrices"])):
+        inverse = tuple(tuple(values[4 * column + row] for column in range(4)) for row in range(4))
+        matrices.append(multiply(worlds[document["nodes"][joint]["name"]], inverse))
+    found = []
+    for point, weights, joints in zip(
+        points, glb_accessor(glb, attributes["WEIGHTS_0"]), glb_accessor(glb, attributes["JOINTS_0"])
+    ):
+        moved = [transform_point(matrices[joint], point) for joint in joints]
+        found.append(tuple(sum(weight * item[axis] for weight, item in zip(weights, moved)) for axis in range(3)))
+    return found
+
+
+def to_gltf(point: tuple[float, float, float]) -> tuple[float, float, float]:
+    x, y, z = point
+    return (-x, z, y)
+
+
+#: Un esqueleto con ramas que no son del modelo: una cámara y un arma.
+RIG_NODES = [
+    Node("Camera", -1, (0.0, -100.0, 0.0), (0.0, 0.0, 0.0)),
+    Node("Root", -1, (0.0, 0.0, 30.0), (0.0, 0.0, 90.0)),
+    Node("Spine", 1, (0.0, 0.0, 10.0), (20.0, -30.0, 40.0)),
+    Node("Head", 2, (0.0, 1.0, 12.0), (0.0, 45.0, 0.0)),
+    Node("Hat", 3, (0.0, 0.0, 3.0), (0.0, 0.0, 0.0)),
+]
+
+
+def bind_of(matrix: tuple) -> tuple[float, ...]:
+    """La inversa de una postura, en el orden en que la guarda el `.2`."""
+    inverse = invert(matrix)
+    return tuple(inverse[row][column] for column in range(4) for row in range(4))
+
+
+def rig_binds(*names: str, shift: float = 0.0) -> dict[str, tuple[float, ...]]:
+    """Las binds de esos huesos en `RIG_NODES`, movidas ``shift`` sobre X."""
+    worlds = node_transforms(RIG_NODES)
+    move = ((1.0, 0.0, 0.0, shift), *IDENTITY[1:])
+    return {name: bind_of(multiply(move, worlds[name])) for name in names}
+
+
+def rig_object(nodes: list[Node], *meshes: str) -> BodObject:
+    """Un `.o3d` con ese árbol de nodos y que dibuja esos `.2`."""
+    items = [
+        BodObject("Node3D", Name=node.name, Position=BodVector(node.position), Rotation=BodVector(node.rotation), Children=[])
+        for node in nodes
+    ]
+    top = []
+    for node, item in zip(nodes, items):
+        (top if node.parent < 0 else items[node.parent].properties["Children"]).append(item)
+    return BodObject(
+        "Object3D",
+        Skeleton=BodObject("Skeleton3D", Children=top),
+        Visuals=[BodObject("SkinMeshVisual", MeshName=mesh, MeshID=0) for mesh in meshes],
+    )
+
+
+def skinned_model(binds: dict[str, tuple[float, ...]], **options: object) -> bytes:
+    bones = tuple((name, index) for index, name in enumerate(binds))
+    return make_model(
+        [make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, material="Skin", bones=bones, binds=binds, **options)]
+    )
+
+
+class RigTests(LanguageMixin, unittest.TestCase):
+    def _bones(self, binds: dict[str, tuple[float, ...]]) -> list:
+        return parse_model(skinned_model(binds)).bones
+
+    def _parents(self, joints: list) -> dict[str, str | None]:
+        return {joint.name: joints[joint.parent].name if joint.parent >= 0 else None for joint in joints}
+
+    def _assert_in_bind_pose(self, joints: list, bones: list) -> None:
+        worlds = {joint.name: joint.world for joint in joints}
+        for bone in bones:
+            inverse = tuple(tuple(bone.inverse_bind[4 * column + row] for column in range(4)) for row in range(4))
+            for row, expected in zip(multiply(worlds[bone.name], inverse), IDENTITY):
+                for got, wanted in zip(row, expected):
+                    self.assertAlmostEqual(got, wanted, places=4)
+
+    def test_a_matching_skeleton_comes_whole_without_the_other_branches(self) -> None:
+        bones = self._bones(rig_binds("Head"))
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        self.assertEqual(self._parents(joints), {"Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"})
+        self.assertEqual(joints[0].translation, (0.0, 0.0, 30.0))
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_a_bone_out_of_place_takes_the_pose_of_the_model(self) -> None:
+        bones = self._bones({**rig_binds("Spine"), **rig_binds("Head", shift=5.0)})
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        self.assertEqual([joint.name for joint in joints], ["Root", "Spine", "Head", "Hat"])
+        self._assert_in_bind_pose(joints, bones)
+        # El sombrero, que no es del modelo, sigue a la cabeza.
+        expected = transform_point(node_transforms(RIG_NODES)["Hat"], (0.0, 0.0, 0.0))
+        got = transform_point(joints[3].world, (0.0, 0.0, 0.0))
+        self.assertAlmostEqual(got[0] - expected[0], 5.0, places=4)
+
+    def test_when_no_bone_matches_only_those_of_the_model_come_out(self) -> None:
+        bones = self._bones(rig_binds("Head", "Root", shift=50.0))
+        joints = build_skeleton(bones, Rig("body", "p", RIG_NODES))
+        # Spine no es del modelo: Head cuelga del hueso anterior que sí lo es.
+        self.assertEqual(self._parents(joints), {"Root": None, "Head": "Root"})
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_with_clips_the_nodes_they_need_come_out_too(self) -> None:
+        rig = Rig("body", "p", MOVING_NODES)
+        bones = self._bones(rig_binds("Head", shift=50.0))
+        joints = build_skeleton(bones, rig, animated=True)
+        # Los que tiene encima la cabeza y el del movimiento, y nada más.
+        self.assertEqual(self._parents(joints), {"Node Motion": None, "Root": None, "Spine": "Root", "Head": "Spine"})
+        self._assert_in_bind_pose(joints, bones)
+        spine = next(joint for joint in joints if joint.name == "Spine")
+        self.assertEqual((spine.translation, spine.rotation), (MOVING_NODES[3].position, node_quaternion(MOVING_NODES[3])))
+        # Si coincide la postura ya salía la rama entera, y solo se añade el del movimiento.
+        bones = self._bones(rig_binds("Head"))
+        names = [{joint.name for joint in build_skeleton(bones, rig, animated=animated)} for animated in (False, True)]
+        self.assertEqual(names[1] - names[0], {"Node Motion"})
+
+    def test_a_piece_without_bones_brings_the_node_it_hangs_from(self) -> None:
+        rig = Rig("body", "p", MOVING_NODES)
+        chain = {"Root": None, "Spine": "Root", "Head": "Spine", "Hat": "Head"}
+        motion = {"Node Motion": None}
+        cases = [
+            # El mango no está en la mano, y la hoja va con el mango.
+            ("next to a bone", rig_binds("Head", shift=50.0), {"Hat"}, {"Head": None, "Hat": "Head"}, motion | chain, 50.0),
+            ("with others between them", rig_binds("Root", shift=50.0), {"Hat"}, {"Root": None, "Hat": "Root"}, motion | chain, 50.0),
+            ("in another branch", rig_binds("Head"), {"Camera"}, chain | {"Camera": None}, motion | chain | {"Camera": None}, 0.0),
+            ("without bones", {}, {"Camera", "Hat"}, {"Camera": None, "Hat": None}, motion | chain | {"Camera": None}, 0.0),
+        ]
+        for label, binds, hooks, still, moving, shift in cases:
+            bones = self._bones(binds) if binds else []
+            for animated, expected in ((False, still), (True, moving)):
+                with self.subTest(label, animated=animated):
+                    joints = build_skeleton(bones, rig, frozenset(hooks), animated=animated)
+                    self.assertEqual(self._parents(joints), expected)
+                    self._assert_in_bind_pose(joints, bones)
+                    for joint in joints:
+                        if joint.name in hooks:
+                            x, y, z = transform_point(node_transforms(MOVING_NODES)[joint.name], (1.0, 2.0, 3.0))
+                            for got, wanted in zip(transform_point(joint.world, (1.0, 2.0, 3.0)), (x + shift, y, z)):
+                                self.assertAlmostEqual(got, wanted, places=4)
+
+    def test_without_a_skeleton_the_bones_come_out_loose(self) -> None:
+        bones = self._bones(rig_binds("Head", "Spine"))
+        joints = build_skeleton(bones, None)
+        self.assertEqual(self._parents(joints), {"Head": None, "Spine": None})
+        self._assert_in_bind_pose(joints, bones)
+
+    def test_an_impossible_bind_pose_is_a_format_error(self) -> None:
+        with self.assertRaisesRegex(FormatError, "Head"):
+            build_skeleton(self._bones({"Head": (0.0,) * 16}), None)
+
+    def test_the_choice_goes_from_the_pose_to_the_name(self) -> None:
+        bones = self._bones(rig_binds("Head"))
+        moved = [RIG_NODES[0], Node("Root", -1, (9.0, 0.0, 30.0), (0.0, 0.0, 90.0)), *RIG_NODES[2:]]
+        own = "media/characters/jailer."
+        common = "media/characters/jailer_common."
+        cases = [
+            ("the pose comes first", [Rig("b", own, moved, frozenset({"jailer"})), Rig("a", "x.", RIG_NODES)], "a"),
+            ("the one that draws the model", [Rig("a", own, RIG_NODES), Rig("b", own, RIG_NODES, frozenset({"jailer"}))], "b"),
+            ("the same package", [Rig("a", common, RIG_NODES), Rig("b", own, RIG_NODES)], "b"),
+            ("a shared package", [Rig("a", "x.", RIG_NODES), Rig("b", common, RIG_NODES)], "b"),
+            ("the closest name", [Rig("ice", common, RIG_NODES), Rig("jailer_base", common, RIG_NODES)], "jailer_base"),
+            ("one with every bone", [Rig("a", own, RIG_NODES[:3]), Rig("b", "x.", RIG_NODES)], "b"),
+        ]
+        for label, rigs, expected in cases:
+            for order in (rigs, rigs[::-1]):
+                with self.subTest(label):
+                    self.assertEqual(choose_rig(order, bones, model="Jailer", package=own).name, expected)
+        self.assertIsNone(choose_rig([Rig("a", own, RIG_NODES[:3])], bones, model="jailer", package=own))
+
+    def test_a_model_without_bones_is_known_by_the_nodes_it_asks_for(self) -> None:
+        rigs = [Rig("axeman", "x.", RIG_NODES[:3]), Rig("boss", "y.", RIG_NODES)]
+
+        def choose(*hooks: str) -> str | None:
+            rig = choose_rig(rigs, [], frozenset(hooks), model="arrow", package="z.")
+            return rig.name if rig else None
+
+        self.assertEqual(choose("Spine", "Hat"), "boss")
+        self.assertIsNone(choose("Nobody"))
+        # Que los dos nombres empiecen por «a» es casualidad: gana el más completo.
+        self.assertEqual(choose("Spine"), "boss")
+
+
+class AnmKeys:
+    """Las claves de una pista sintética: el nodo y sus curvas, por fotograma."""
+
+    def __init__(self, node: str, turn=None, place=None, scale=None, *, named: bool = False, fine: bool = False) -> None:
+        self.node = node
+        self.turn = turn or {0: (0.0, 0.0, 0.0, 1.0)}
+        self.place = place or {0: (0.0, 0.0, 0.0)}
+        self.scale = scale
+        self.named = named
+        self.fine = fine
+
+
+#: Lo que vale cada unidad de un cuaternión comprimido.
+TURN_UNIT = 8.632728713564575e-05
+
+
+def anm_turn(quaternion: tuple[float, ...]) -> tuple[bytes, bytes]:
+    """Un tramo de giro de una sola clave, con su corrección."""
+    x, y, z, w = quaternion
+    passive = [-x, -y, -z, w]
+    omitted = max(range(4), key=lambda axis: abs(passive[axis]))
+    sign = -1 if passive[omitted] < 0 else 1
+    head, fixes = bytearray(), bytearray()
+    for axis, value in enumerate(passive):
+        if axis == omitted:
+            continue
+        units = round(sign * value / TURN_UNIT)
+        base = min(31, (units + 128) >> 8)
+        code, step = next((code, step) for code, step in enumerate((1, 2, 4, 16)) if -128 <= round((units - 256 * base) / step) <= 127)
+        head.append(base & 63 | code << 6)
+        fixes.append(round((units - 256 * base) / step) & 255)
+    head.append(omitted << 6)
+    return bytes(head), bytes(fixes)
+
+
+def anm_curve(keys: dict[int, tuple[float, ...]], parts: list[tuple[bytes, bytes]]) -> bytes:
+    """El cuerpo de una curva: cuenta, tramos, correcciones y fotogramas."""
+    frames = list(keys)
+    steps = bytes(after - before for before, after in zip([0, *frames], frames))
+    data = struct.pack("<H", len(keys)) + b"".join(head for head, _fix in parts) + b"".join(fix for _head, fix in parts) + steps
+    return data + bytes(-len(data) % 2)
+
+
+def make_anm(name: str, tracks: list[AnmKeys], *, frames: int, flags: int = 0, fps: int = 30) -> bytes:
+    """Un `.anm` como los del juego, con un tramo por clave."""
+    body = bytearray(16) + name.encode("latin-1") + b"\0"
+    for track in tracks:
+        body.append(2 | (4 if track.scale else 0) | (1 if track.named else 0) | (16 if track.fine else 0))
+        if track.named:
+            body += track.node.encode("latin-1") + b"\0"
+        else:
+            body += bytes(-len(body) % 8) + struct.pack("<Q", bod_hash(track.node))
+        body += bytes(-len(body) % 2) + struct.pack("<h", 32767)
+        body += anm_curve(track.turn, [anm_turn(value) for value in track.turn.values()])
+        unit = 32 if track.fine else 1
+        places = []
+        # El juego guarda en un solo tramo la posición de un nodo que está quieto.
+        still = len(set(track.place.values())) == 1
+        for value in track.place.values():
+            bases = [round(2 * unit * item) for item in value]
+            fixes = [round((unit * item - base / 2) / 0.032) for item, base in zip(value, bases)]
+            head = struct.pack("<H3h", len(track.place) if still else 1, *bases)
+            places.append((b"" if still and places else head, struct.pack("<3b", *fixes)))
+        body += anm_curve(track.place, places)
+        if track.scale:
+            body += anm_curve(track.scale, [(struct.pack("<3e", *value), b"") for value in track.scale.values()])
+    body[:16] = b"ANM\x01\x00" + struct.pack("<BHII", fps, frames, len(body) - 16, flags)
+    return bytes(body)
+
+
+def turn_about(axis: int, degrees: float) -> tuple[float, ...]:
+    """El giro de un nodo sobre uno de sus ejes, como cuaternión."""
+    rotation = [0.0, 0.0, 0.0]
+    rotation[axis] = degrees
+    return node_quaternion(Node("", -1, (0.0, 0.0, 0.0), tuple(rotation)))
+
+
+class AnmTests(LanguageMixin, unittest.TestCase):
+    def _assert_same_turn(self, got, expected, places: int = 3) -> None:
+        self.assertAlmostEqual(abs(sum(a * b for a, b in zip(got, expected))), 1.0, places=places + 3)
+
+    def test_reads_the_curves_of_each_track(self) -> None:
+        turns = {0: turn_about(0, 30.0), 4: turn_about(2, -100.0), 9: turn_about(1, 170.0)}
+        places = {0: (1.0, -2.25, 300.3), 9: (0.0, 0.5, -7.1)}
+        data = make_anm("Run", [AnmKeys("Head", turns, places, {0: (1.0, 0.5, 2.0)}), AnmKeys("Hat", named=True)], frames=10, flags=1)
+        clip = parse_anm(data)
+        self.assertEqual((clip.name, clip.fps, clip.frame_count, clip.additive), ("Run", 30, 10, False))
+        self.assertEqual([track.target for track in clip.tracks], [bod_hash("Head"), "Hat"])
+        head = clip.tracks[0]
+        self.assertEqual(head.rotation.frames, [0, 4, 9])
+        for got, expected in zip(zip(*head.rotation.columns), turns.values()):
+            self._assert_same_turn(got, expected)
+        for got, expected in zip(zip(*head.position.columns), places.values()):
+            for a, b in zip(got, expected):
+                self.assertAlmostEqual(a, b, delta=0.0161)
+        self.assertEqual([column[0] for column in head.scale.columns], [1.0, 0.5, 2.0])
+        self.assertIsNone(clip.tracks[1].scale)
+        # Se pueden leer solo las pistas que hagan falta.
+        self.assertEqual([track.target for track in parse_anm(data, {"Hat"}).tracks], ["Hat"])
+
+    def test_a_fine_track_divides_its_positions(self) -> None:
+        clip = parse_anm(make_anm("Fine", [AnmKeys("Head", place={0: (1.2345, 0.0, -0.4321)}, fine=True)], frames=1))
+        x, y, z = (column[0] for column in clip.tracks[0].position.columns)
+        self.assertAlmostEqual(x, 1.2345, delta=0.0006)
+        self.assertAlmostEqual(z, -0.4321, delta=0.0006)
+
+    def test_a_segment_of_turns_moves_towards_the_next_one(self) -> None:
+        # Dos claves que salen de la base 10 y van hacia la 14, y una tercera ya en ella.
+        segments = bytes([10, 0, 0, 3 << 6 | 1, 14, 0, 0, 3 << 6 | 0])
+        fixes = bytes([0, 0, 0, 5, 0, 0, 0, 0, 0])
+        for flags, extra in ((2, 0), (2 | 32, 128)):
+            body = bytearray(16) + b"T\0" + bytes([flags]) + bytes(5) + struct.pack("<Qh", 7, 0)
+            body += struct.pack("<H", 3) + segments + fixes + bytes([0, 3, 3]) + struct.pack("<H", 0)
+            body[:16] = b"ANM\x01\x00" + struct.pack("<BHII", 30, 7, len(body) - 16, 0)
+            curve = parse_anm(bytes(body)).tracks[0].rotation
+            units = [round(value / TURN_UNIT) for value in curve.columns[0]]
+            self.assertEqual(units, [2560 + extra, 2560 + 512 + 5 + extra, 3584 + extra])
+
+    def test_a_curve_ends_where_the_clip_does(self) -> None:
+        line = Curve([0, 4, 10], [[0.0, 4.0, 10.0]])
+        self.assertIs(line.until(10), line)
+        self.assertEqual(line.until(4), Curve([0, 4], [[0.0, 4.0]]))
+        self.assertEqual(line.until(7), Curve([0, 4, 7], [[0.0, 4.0, 7.0]]))
+        self.assertEqual(Curve([3], [[5.0]]).until(1), Curve([1], [[5.0]]))
+        # Los giros, por el arco más corto aunque el signo diga lo contrario.
+        first, second = turn_about(2, 0.0), tuple(-value for value in turn_about(2, 120.0))
+        turn = Curve([0, 8], [list(pair) for pair in zip(first, second)]).until(2)
+        self._assert_same_turn([column[-1] for column in turn.columns], turn_about(2, 30.0))
+
+    def test_the_outline_tells_lengths_and_keys(self) -> None:
+        tracks = [
+            AnmKeys("Head", {0: turn_about(0, 10.0), 5: turn_about(0, 20.0)}, {0: (0.0, 1.0, 12.0), 5: (0.0, 1.0, 12.0)}),
+            AnmKeys("Root", place={0: (0.0, 0.0, 0.0), 5: (9.0, 0.0, 0.0)}, scale={0: (2.0, 2.0, 2.0)}),
+        ]
+        outline = read_outline(make_anm("Run", tracks, frames=6, flags=2))
+        self.assertEqual((outline.name, outline.frame_count, outline.flags), ("Run", 6, 2))
+        self.assertEqual(outline.targets, (bod_hash("Head"), bod_hash("Root")))
+        self.assertEqual(outline.scaled, {bod_hash("Root")})
+        # La cabeza solo gira, así que se sabe su longitud; la raíz se desplaza.
+        for got, expected in zip(outline.places, (0.0, 1.0, 12.0)):
+            self.assertAlmostEqual(got, expected, delta=0.0161)
+        self.assertTrue(all(map(math.isnan, outline.places[3:])))
+        # Una posición quieta cuenta como una clave, aunque el juego la repita.
+        self.assertEqual(list(outline.keys), [2 + 1, 1 + 2 + 1])
+
+    def test_the_outline_tells_which_nodes_move(self) -> None:
+        turn, other, place = turn_about(0, 10.0), turn_about(0, 20.0), (0.0, 1.0, 12.0)
+        cases = [
+            ("a single key", AnmKeys("Head", {0: turn}, {0: place}), False),
+            ("the same key twice", AnmKeys("Head", {0: turn, 5: turn}, {0: place, 5: place}), False),
+            ("it turns", AnmKeys("Head", {0: turn, 5: other}, {0: place}), True),
+            ("it goes elsewhere", AnmKeys("Head", {0: turn}, {0: place, 5: (0.0, 1.0, 13.0)}), True),
+            ("it grows", AnmKeys("Head", {0: turn}, {0: place}, {0: (2.0, 2.0, 2.0)}), True),
+        ]
+        for label, track, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(read_outline(make_anm("Run", [track], frames=6)).moves, bytes([expected]))
+
+    def test_an_additive_track_is_laid_over_the_pose(self) -> None:
+        pose = Node("Head", -1, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0))
+        turn = turn_about(0, 40.0)
+        clip = parse_anm(make_anm("Flinch", [AnmKeys("Head", {0: turn}, {0: (0.5, 0.0, 0.0)})], frames=1, flags=2))
+        self.assertTrue(clip.additive)
+        track = compose(clip.tracks[0], pose.position, node_quaternion(pose))
+        self.assertAlmostEqual(track.position.columns[0][0], 1.5, places=2)
+        self.assertEqual(track.position.columns[1][0], 2.0)
+        # Primero el giro del nodo y luego la diferencia, en los ejes del padre.
+        self._assert_same_turn([column[0] for column in track.rotation.columns], multiply_quaternions(turn, node_quaternion(pose)))
+
+    def test_rejects_what_does_not_add_up(self) -> None:
+        good = make_anm("Run", [AnmKeys("Head", {0: turn_about(0, 10.0), 5: turn_about(0, 20.0)})], frames=6)
+        repeated = bytearray(good)
+        repeated[good.index(bytes([0, 5]), 40) + 1] = 0
+        unknown = bytearray(good)
+        unknown[20] = 0x42
+        short = good[:-8]
+        cases = {
+            "signature": b"nada" * 8,
+            "version 2": good[:3] + b"\x02" + good[4:],
+            "header": good[:6] + b"\0\0" + good[8:],
+            "flags 0x42": bytes(unknown),
+            "repeats a frame": bytes(repeated),
+            "truncated": short[:8] + struct.pack("<I", len(short) - 16) + short[12:],
+        }
+        for message, data in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(FormatError, message):
+                parse_anm(data)
+        set_language("es")
+        with self.assertRaisesRegex(FormatError, "firma ANM"):
+            read_outline(b"nada" * 8)
+
+
+def hashed(nodes: list[Node]) -> list[Node]:
+    """Los mismos nodos, con el hash que lleva su nombre en los archivos sintéticos."""
+    return [replace(node, name_hash=bod_hash(node.name)) for node in nodes]
+
+
+#: `RIG_NODES` con el nodo suelto en el que los clips guardan lo que avanzan.
+MOVING_NODES = hashed(
+    [Node("Node Motion", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
+    + [replace(node, parent=node.parent + 1 if node.parent >= 0 else -1) for node in RIG_NODES]
+)
+
+
+def still_track(node: Node, *, stretch: float = 1.0) -> AnmKeys:
+    """Una pista que deja el nodo donde está, salvo que se estire."""
+    return AnmKeys(node.name, {0: node_quaternion(node)}, {0: tuple(stretch * value for value in node.position)})
+
+
+class ClipTests(LanguageMixin, unittest.TestCase):
+    OWN = "media/characters/hero."
+
+    def _package(self, package: str, clips: dict[str, bytes], *, named: bool = True) -> Entry:
+        # Los clips de cada paquete se guardan por su ruta: hace falta otra cada vez.
+        source = SCRATCH / f"clips_{self.id().rsplit('.', 1)[-1]}_{next(self.numbers)}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp([(8, name.encode(), data) for name, data in clips.items()], named=named))
+        return Entry(package, 0, source.stat().st_size, source, "upak-segment")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.numbers = itertools.count()
+        self.puppet = make_puppet(Rig("hero", self.OWN, MOVING_NODES), {"Head"}, self.OWN)
+
+    def _clip(self, *nodes: str, stretch: float = 1.0, others: int = 0, flags: int = 0, moving: tuple[str, ...] = ()) -> bytes:
+        by_name = {node.name: node for node in MOVING_NODES}
+        tracks = [still_track(by_name[name], stretch=stretch) for name in nodes]
+        tracks += [AnmKeys(name, place={0: (0.0, 0.0, 0.0), 1: (90.0, 0.0, 0.0)}) for name in moving]
+        tracks += [AnmKeys(f"Foe {number}", place={0: (0.0, 0.0, 40.0)}) for number in range(others)]
+        return make_anm("Clip", tracks, frames=1, flags=flags)
+
+    def test_the_puppet_knows_what_moves_it_and_what_comes_out(self) -> None:
+        self.assertEqual(self.puppet.moving, {"Root", "Spine", "Head"})
+        self.assertEqual({target for target in self.puppet.exported if isinstance(target, str)}, {"Node Motion", "Root", "Spine", "Head"})
+        self.assertIn(bod_hash("Head"), self.puppet.exported)
+
+    def test_a_clip_fits_the_skeleton_whose_lengths_it_repeats(self) -> None:
+        body = ("Root", "Spine", "Head", "Hat")
+        far, shared = "media/world/tomb.", "media/characters/hero_common."
+        cases = [
+            ("the same lengths, anywhere", far, self._clip(*body), True),
+            ("a scene with somebody else", far, self._clip(*body, others=20), True),
+            ("another skeleton with the same names", self.OWN, self._clip(*body, stretch=1.5), False),
+            ("bones a little out of place", self.OWN, self._clip(*body, stretch=1.08), True),
+            ("the same in the shared package", shared, self._clip(*body, stretch=1.08), True),
+            ("the same in a package of others", far, self._clip(*body, stretch=1.08), False),
+            ("nothing of the model moves", self.OWN, self._clip("Camera", "Hat"), False),
+            ("too little to tell, but at home", self.OWN, self._clip("Node Motion", "Head"), True),
+            ("too little to tell, elsewhere", far, self._clip("Node Motion", "Head"), False),
+            ("with most of its nodes moving", self.OWN, self._clip("Head", "Hat", moving=("Root", "Spine", "Camera")), True),
+            ("mostly about somebody else", self.OWN, self._clip("Head", others=2), False),
+            ("somebody else opens it", self.OWN, self._clip(others=20, moving=("Spine", "Head")), True),
+            ("somebody else opens it, elsewhere", far, self._clip(others=20, moving=("Spine", "Head")), False),
+            ("somebody else moves a bit of it", self.OWN, self._clip(others=20, moving=("Head",)), False),
+            ("it is there, but does nothing", self.OWN, self._clip("Spine", "Head", others=20), False),
+            ("additive, at home", shared, self._clip(*body, stretch=0.0, flags=2), True),
+            ("additive, elsewhere", far, self._clip(*body, stretch=0.0, flags=2), False),
+        ]
+        for label, package, data, expected in cases:
+            with self.subTest(label):
+                clips = package_clips(self._package(package, {"clip": data}))
+                self.assertEqual(len(choose_among(clips)(self.puppet)), int(expected))
+
+    def test_what_a_clip_cannot_tell_its_package_does(self) -> None:
+        body = ("Root", "Spine", "Head", "Hat")
+        package = self._package("media/characters/maker_common.", {
+            "flinch": self._clip(*body, stretch=0.0, flags=2), "nod": self._clip("Head"), "run": self._clip(*body),
+        })
+        self.assertEqual(len(choose_among(package_clips(package))(self.puppet)), 3)
+
+    def test_the_pose_of_an_open_chest_comes_with_the_clip_that_opens_it(self) -> None:
+        package = self._package(self.OWN, {
+            "open": self._clip(others=20, moving=("Spine", "Head")),
+            "opened": self._clip("Spine", "Head", others=20),
+            "walk": self._clip(others=20),
+        })
+        self.assertEqual(len(choose_among(package_clips(package))(self.puppet)), 2)
+
+    def test_the_packages_of_the_model_go_first(self) -> None:
+        data = {"clip": self._clip("Root", "Spine", "Head", "Hat")}
+        names = ["media/world/tomb.", "media/characters/hero_common.", self.OWN]
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(name, data) for name in names])]
+        found = [clips[0].folder for clips in find_clips(self.puppet, archives)]
+        self.assertEqual(found, ["hero_common", "hero", "tomb"])
+
+    def test_several_packages_are_read_at_once_and_come_in_order(self) -> None:
+        data = {"clip": self._clip("Root", "Spine", "Head", "Hat")}
+        packages = [self._package(f"media/world/{name}.", data) for name in "abcdef"]
+        second = threading.Event()
+
+        def read(package: Entry, *, cancel: threading.Event | None = None) -> list:
+            # El primero no acaba hasta que otro hilo ha leído ya el segundo.
+            if package is packages[0]:
+                self.assertTrue(second.wait(10))
+            found = package_clips(package, cancel=cancel)
+            if package is packages[1]:
+                second.set()
+            return found
+
+        archives = [Archive("media.upak", SCRATCH, "upak", packages)]
+        with mock.patch("darkstractor.clips.package_clips", side_effect=read):
+            found = [clips[0].folder for clips in find_clips(self.puppet, archives)]
+        self.assertEqual(found, list("abcdef"))
+
+    def test_an_error_while_reading_reaches_who_searches(self) -> None:
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(self.OWN, {"clip": self._clip("Head")})])]
+        with mock.patch("darkstractor.clips.package_clips", side_effect=OSError("disk gone")):
+            with self.assertRaisesRegex(OSError, "disk gone"):
+                list(find_clips(self.puppet, archives))
+        self.assertEqual(list(find_clips(self.puppet, [])), [])
+
+    def test_no_module_brings_unused_libraries_into_the_executable(self) -> None:
+        """PyInstaller mete todo lo que se importe, y lo que eso importe a su vez."""
+        unwanted = {"asyncio", "concurrent", "http", "multiprocessing", "ssl", "urllib", "xml"}
+        for path in PACKAGE.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = {(node.module or "").split(".")[0]}
+                else:
+                    continue
+                self.assertEqual(names & unwanted, set(), path.name)
+
+    def test_clips_are_asked_for_by_name(self) -> None:
+        def clip(name: str) -> bytes:
+            return make_anm(name, [still_track(MOVING_NODES[4])], frames=31)
+
+        package = self._package(self.OWN, {name: clip(name) for name in ("Idle", "Run_F", "Run_L", "Trot")})
+        archives = [Archive("media.upak", SCRATCH, "upak", [package])]
+        for patterns, expected in (
+            (["run_f"], ["Run_F"]), (["RUN*"], ["Run_F", "Run_L"]), (["*"], ["Idle", "Run_F", "Run_L", "Trot"]),
+            (["idle", "?rot"], ["Idle", "Trot"]), (["run"], []),
+        ):
+            with self.subTest(patterns):
+                chosen = choose_named(patterns, archives)(self.puppet)
+                self.assertEqual([item.name for item in chosen], expected)
+        self.assertEqual([clip.seconds for clip in package_clips(package)], [1.0] * 4)
+
+    def test_a_package_without_names_uses_those_of_its_clips(self) -> None:
+        data = make_anm("Door_Open", [still_track(MOVING_NODES[4])], frames=1)
+        package = self._package(self.OWN, {"x": data, "y": b"ANM\x01 roto"}, named=False)
+        # El ilegible se salta, y no estropea a los demás.
+        self.assertEqual([clip.name for clip in package_clips(package)], ["Door_Open"])
+        self.assertIs(package_clips(package), package_clips(package))
+
+    def test_repeated_names_take_the_one_of_their_package(self) -> None:
+        def clips(package: str) -> list:
+            return package_clips(self._package(package, {"Idle": make_anm("Idle", [still_track(MOVING_NODES[4])], frames=1)}))
+
+        found = [*clips("media/a/one."), *clips("media/a/two."), *clips("media/b/two.")]
+        self.assertEqual(unique_names(found), ["Idle (one)", "Idle (two)", "Idle (two) 2"])
+        self.assertEqual(unique_names(found[:1]), ["Idle"])
+
+    def test_the_search_can_be_cancelled(self) -> None:
+        cancel = threading.Event()
+        cancel.set()
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(self.OWN, {"clip": self._clip("Head")})])]
+        with self.assertRaises(CancelledError):
+            list(find_clips(self.puppet, archives, cancel=cancel))
+
+
+class GlbFilesMixin:
+    """Paquetes y carpetas de salida que se borran al acabar cada test."""
+
+    def _segment(self, name: str, members: list[tuple[int, bytes, bytes]], variant: int = 0) -> Entry:
+        source = SCRATCH / f"{name.replace('/', '_')}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp(members, variant=variant))
+        return Entry(f"{name}.", 0, source.stat().st_size, source, "upak-segment")
+
+    def _output(self, name: str) -> Path:
+        output = SCRATCH / name
+        shutil.rmtree(output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        return output
+
+    def _assert_points(self, got: list, expected: list, places: int = 4) -> None:
+        self.assertEqual(len(got), len(expected))
+        for point, wanted in zip(got, expected):
+            for a, b in zip(point, wanted):
+                self.assertAlmostEqual(a, b, places=places)
+
+
+def pieces_of(*nodes: str, binds: dict[str, tuple[float, ...]] | None = None) -> list[tuple[int, bytes, bytes]]:
+    """Un objeto sin nodos: una pieza fija por cada nodo de otro y, si se dan binds, una con huesos."""
+    square = {"positions": SQUARE, "indices": SQUARE_INDICES}
+    drawn = [BodObject("StaticMeshVisual", MeshName="tool", MeshID=number, RefNode=node) for number, node in enumerate(nodes)]
+    meshes = [make_submesh(skinned=False, **square) for _node in nodes]
+    if binds:
+        drawn.append(BodObject("SkinMeshVisual", MeshName="tool", MeshID=len(nodes)))
+        bones = tuple((name, index) for index, name in enumerate(binds))
+        meshes.append(make_submesh(skinned=True, bones=bones, binds=binds, **square))
+    return [(1, b"tool", make_bod(BodObject("Object3D", Visuals=drawn))), (2, b"tool", make_model(meshes))]
+
+
+class GlbExportTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
+    def _export(self, name: str, members: list[tuple[int, bytes, bytes]], *, variant: int = 0, index: int = 0, others: tuple[Entry, ...] = ()):
+        segment = self._segment(name, members, variant)
+        archives = [Archive("media.upak", segment.source, "upak", [segment, *others])]
+        result = export_glb(list_obp_members(segment)[index], archives, self._output(f"salida_{name.replace('/', '_')}"))
+        return result, read_glb(result.path.read_bytes())
+
+    def test_a_static_model_changes_axes_winding_and_v(self) -> None:
+        result, glb = self._export(
+            "glb_estatico",
+            [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Stone")]))],
+        )
+        document, _binary = glb
+        self.assertEqual(result.path.name, "wall.glb")
+        self.assertEqual((result.rig, result.joints), (None, 0))
+        self.assertNotIn("skins", document)
+        primitive = document["meshes"][0]["primitives"][0]
+        attributes = primitive["attributes"]
+        self.assertEqual(sorted(attributes), ["NORMAL", "POSITION", "TEXCOORD_0"])
+        self.assertEqual(glb_accessor(glb, attributes["POSITION"]), [to_gltf(point) for point in SQUARE])
+        self.assertEqual(glb_accessor(glb, attributes["NORMAL"]), [to_gltf(vertex_normal(index)) for index in range(4)])
+        self.assertEqual(glb_accessor(glb, attributes["TEXCOORD_0"]), [(vertex_uv(index)[0], vertex_uv(index)[1] + 1) for index in range(4)])
+        self.assertEqual([item[0] for item in glb_accessor(glb, primitive["indices"])], [0, 2, 1, 0, 3, 2])
+        self.assertEqual(document["materials"][primitive["material"]]["name"], "Stone")
+        bounds = document["accessors"][attributes["POSITION"]]
+        self.assertEqual((bounds["min"], bounds["max"]), ([-1.0, 5.0, -1.0], [1.0, 5.0, 1.0]))
+
+    def test_bones_leave_every_vertex_where_the_model_has_it(self) -> None:
+        influences = [
+            ((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0)),
+            ((0.2, 0.2, 0.0, 0.0), (1, 0, 0, 0)),
+            ((0.25, 0.25, 0.5, 0.0), (1, 1, 0, 0)),
+            ((0.0, 0.0, 0.0, 0.0), (1, 0, 0, 0)),
+        ]
+        poses = {
+            "same_pose": rig_binds("Head", "Spine"),
+            "one_moved": {**rig_binds("Head", shift=4.0), **rig_binds("Spine")},
+            "all_moved": rig_binds("Head", "Spine", shift=40.0),
+        }
+        for label, binds in poses.items():
+            for variant in (0, 1):
+                with self.subTest(label, variant=variant):
+                    result, glb = self._export(
+                        f"glb_huesos_{label}_{variant}",
+                        [(2, b"body", skinned_model(binds, influences=influences)), (1, b"body", make_bod(rig_object(RIG_NODES, "body")))],
+                        variant=variant,
+                    )
+                    document, _binary = glb
+                    self.assertEqual(result.rig.name, "body")
+                    self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+                    attributes = document["meshes"][0]["primitives"][0]["attributes"]
+                    weights = glb_accessor(glb, attributes["WEIGHTS_0"])
+                    self._assert_points(weights, [(0.5, 0.5, 0, 0), (0.5, 0.5, 0, 0), (0.5, 0.5, 0, 0), (1, 0, 0, 0)], 6)
+                    # Todo el esqueleto va en la lista, también lo que no mueve vértices.
+                    self.assertEqual(len(document["skins"][0]["joints"]), result.joints)
+                    names = [document["nodes"][joint]["name"] for joint in document["skins"][0]["joints"]]
+                    joints = glb_accessor(glb, attributes["JOINTS_0"])
+                    self.assertEqual([names[joint] for joint in joints[0][:2]], ["Head", "Spine"])
+                    self.assertEqual(names[joints[3][0]], "Spine")
+
+    def test_the_skeleton_can_come_from_a_shared_character_package(self) -> None:
+        shared = self._segment("media/characters/hero_common", [(1, b"hero_base", make_bod(rig_object(RIG_NODES)))])
+        elsewhere = self._segment("media/world/props", [(1, b"aaa", make_bod(rig_object(RIG_NODES)))])
+        result, glb = self._export(
+            "media/items/armor", [(2, b"helmet", skinned_model(rig_binds("Head")))], others=(elsewhere, shared)
+        )
+        self.assertEqual((result.rig.name, result.rig.package), ("hero_base", "media/characters/hero_common."))
+        self._assert_points(glb_points(glb, "helmet_00"), [to_gltf(point) for point in SQUARE])
+
+    def test_the_scale_reaches_the_vertices_and_the_bones(self) -> None:
+        members = [
+            (2, b"body", make_model([
+                make_submesh(
+                    skinned=True, positions=SQUARE, indices=SQUARE_INDICES,
+                    bones=(("Head", 0), ("Spine", 1)), binds=rig_binds("Head", "Spine"),
+                    influences=[((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0))] * 4,
+                ),
+                make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+            ])),
+            (1, b"body", make_bod(BodObject(
+                "Object3D",
+                Skeleton=rig_object(RIG_NODES).properties["Skeleton"],
+                Visuals=[
+                    BodObject("SkinMeshVisual", MeshName="body", MeshID=0),
+                    BodObject("StaticMeshVisual", MeshName="body", MeshID=1, RefNode="Camera"),
+                ],
+            ))),
+        ]
+        segment = self._segment("glb_escala", members)
+        entry = list_obp_members(segment)[1]
+        glb = read_glb(export_glb(entry, [], self._output("salida_glb_escala"), scale=0.25).path.read_bytes())
+        self._assert_points(glb_points(glb, "body_00"), [to_gltf(tuple(0.25 * value for value in point)) for point in SQUARE])
+        expected = [to_gltf((0.25 * x, 0.25 * (y - 100.0), 0.25 * z)) for x, y, z in SQUARE]
+        self._assert_points(glb_points(glb, "Camera"), expected)
+        head = glb_worlds(glb[0])["Head"]
+        wanted = to_gltf(tuple(0.25 * value for value in transform_point(node_transforms(RIG_NODES)["Head"], (0.0, 0.0, 0.0))))
+        self._assert_points([transform_point(head, (0.0, 0.0, 0.0))], [wanted])
+
+    def test_a_model_whose_skeleton_is_nowhere_keeps_its_bones(self) -> None:
+        result, glb = self._export("glb_sin_esqueleto", [(2, b"body", skinned_model(rig_binds("Head", "Spine")))])
+        self.assertIsNone(result.rig)
+        self.assertEqual(result.joints, 2)
+        self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+
+    def test_an_object_hangs_each_static_piece_from_its_node(self) -> None:
+        result, glb = self._export(
+            "glb_objeto",
+            [
+                (1, b"statue", make_bod(sample_object())),
+                (2, b"statue", make_model([
+                    make_submesh(skinned=False, positions=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], indices=[0, 1, 2], material="Stone"),
+                    make_submesh(skinned=True, positions=SQUARE, indices=SQUARE_INDICES, bones=(("Arm", 1),), binds={"Arm": bind_of(IDENTITY)}),
+                ])),
+            ],
+        )
+        document, _binary = glb
+        self.assertEqual(result.scene.missing, ["elsewhere #0"])
+        names = [node["name"] for node in document["nodes"] if "mesh" in node]
+        self.assertEqual(sorted(names), ["statue_00", "statue_01"])
+        self._assert_points(glb_points(glb, "statue_01"), [to_gltf(point) for point in SQUARE])
+        # Arm es también un hueso, y el .2 lo tiene en el origen: la pieza va con él.
+        arm = next(node for node in document["nodes"] if node["name"] == "Arm")
+        self.assertEqual([document["nodes"][child]["name"] for child in arm["children"]], ["statue_00"])
+        self._assert_points(glb_points(glb, "statue_00"), [to_gltf(point) for point in ((1, 0, 0), (0, 1, 0), (0, 0, 1))])
+
+    def test_a_static_object_puts_the_mesh_in_the_node_itself(self) -> None:
+        _result, glb = self._export(
+            "glb_objeto_estatico",
+            [
+                (1, b"statue", make_bod(BodObject(
+                    "Object3D",
+                    Skeleton=sample_object().properties["Skeleton"],
+                    Visuals=[
+                        BodObject("StaticMeshVisual", MeshName="statue", MeshID=0, RefNode="Arm"),
+                        BodObject("StaticMeshVisual", MeshName="statue", MeshID=1, RefNode="Arm"),
+                    ],
+                ))),
+                (2, b"statue", make_model([
+                    make_submesh(skinned=False, positions=[(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], indices=[0, 1, 2]),
+                    make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+                ])),
+            ],
+        )
+        expected = [(10.0, 1.0, 5.0), (9.0, 0.0, 5.0), (10.0, 0.0, 6.0)]
+        self._assert_points(glb_points(glb, "Arm"), [to_gltf(point) for point in expected])
+        self._assert_points(glb_points(glb, "statue_01"), [to_gltf((10.0 - y, x, 5.0 + z)) for x, y, z in SQUARE])
+
+    def test_a_blade_hangs_from_a_bone_of_who_carries_it(self) -> None:
+        hero = self._segment("media/characters/hero", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        members = pieces_of("Hat", binds=rig_binds("Head", shift=50.0))
+        result, glb = self._export("media/items/weapons", members, others=(hero,))
+        document, _binary = glb
+        self.assertEqual((result.rig.name, result.joints, result.loose_parts), ("hero", 2, 0))
+        # El mango está modelado lejos de la mano, y la hoja sigue en su punta.
+        self._assert_points(glb_points(glb, "tool_01"), [to_gltf(point) for point in SQUARE])
+        moved = [transform_point(node_transforms(RIG_NODES)["Hat"], point) for point in SQUARE]
+        self._assert_points(glb_points(glb, "tool_00"), [to_gltf((x + 50.0, y, z)) for x, y, z in moved])
+        joints = [document["nodes"][joint] for joint in document["skins"][0]["joints"]]
+        self.assertEqual([joint["name"] for joint in joints], ["Head", "Hat"])
+        self.assertEqual([document["nodes"][child]["name"] for child in joints[1]["children"]], ["tool_00"])
+
+    def test_an_enemy_made_of_pieces_comes_out_assembled(self) -> None:
+        hero = self._segment("media/characters/hero_common", [(1, b"hero", make_bod(rig_object(RIG_NODES)))])
+        nodes = ("Head", "Spine", "Camera")
+        result, glb = self._export("media/characters/golem", pieces_of(*nodes), others=(hero,))
+        document, _binary = glb
+        self.assertEqual((result.rig.name, result.joints, result.loose_parts), ("hero", 3, 0))
+        # Ninguna malla usa el esqueleto, pero sin él Blender no haría un armazón.
+        self.assertFalse(any("skin" in node for node in document["nodes"]))
+        skin, = document["skins"]
+        self.assertEqual({document["nodes"][joint]["name"] for joint in skin["joints"]}, set(nodes))
+        # El visor las pone en el mismo sitio.
+        segment = self._segment("media/characters/golem", pieces_of(*nodes))
+        entry = list_obp_members(segment)[0]
+        scene = load_scene(entry)
+        self.assertEqual(scene.hooks, set(nodes))
+        self.assertTrue(all(part.transform is None for part in scene.parts))
+        place_parts(scene, entry, [Archive("media.upak", segment.source, "upak", [segment, hero])])
+        for number, node in enumerate(nodes):
+            with self.subTest(node):
+                expected = [transform_point(node_transforms(RIG_NODES)[node], point) for point in SQUARE]
+                self._assert_points(glb_points(glb, f"tool_{number:02d}"), [to_gltf(point) for point in expected])
+                part = scene.parts[number]
+                matrix = tuple(tuple(part.transform[4 * column + row] for column in range(4)) for row in range(4))
+                self._assert_points([transform_point(matrix, point) for point in SQUARE], expected)
+                self.assertAlmostEqual(part.bounds[0], min(x for x, _y, _z in expected), places=4)
+
+    def test_a_piece_whose_node_is_nowhere_is_told(self) -> None:
+        segment = self._segment("media/characters/lost", pieces_of("Nobody", "Node Motion"))
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        log: list[str] = []
+        batch = export_glbs(list_obp_members(segment)[:1], archives, self._output("salida_glb_perdida"), log=log.append)
+        glb = read_glb(batch.written[0].read_bytes())
+        # Node Motion está en casi todos los esqueletos: colgar de él no es estar perdida.
+        self.assertIn("tool.o3d has 1 parts whose node is in no skeleton: they come out at the origin", log)
+        for name in ("tool_00", "tool_01"):
+            self._assert_points(glb_points(glb, name), [to_gltf(point) for point in SQUARE])
+        self.assertNotIn("skins", glb[0])
+
+    def test_what_gltf_forbids_is_corrected(self) -> None:
+        data = bytearray(make_model([
+            make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES),
+            make_submesh(skinned=False, positions=SQUARE, indices=[]),
+        ]))
+        geometry = struct.unpack_from("<I", data, 0)[0]
+        first = geometry + 8 + 2 * len(SQUARE_INDICES)
+        struct.pack_into("<f", data, first, float("nan"))
+        struct.pack_into("<3f", data, first + 12 * 4, 0.0, 0.0, 0.0)
+        struct.pack_into("<3f", data, first + 12 * 4 + 48, 0.0, 3.0, 4.0)
+        _result, glb = self._export("glb_raro", [(2, b"odd", bytes(data))])
+        document, _binary = glb
+        # Una submalla sin triángulos no puede ser una malla de glTF.
+        self.assertEqual(len(document["meshes"]), 1)
+        attributes = document["meshes"][0]["primitives"][0]["attributes"]
+        self.assertEqual(glb_accessor(glb, attributes["POSITION"])[0], (0.0, 5.0, -1.0))
+        for x, y, z in glb_accessor(glb, attributes["NORMAL"]):
+            self.assertAlmostEqual(math.sqrt(x * x + y * y + z * z), 1.0, places=6)
+
+    def test_more_than_255_joints_use_two_bytes(self) -> None:
+        nodes = [Node("Root", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
+        nodes += [Node(f"B{index}", 0, (float(index), 0.0, 0.0), (0.0, 0.0, 0.0)) for index in range(300)]
+        worlds = node_transforms(nodes)
+        submeshes = []
+        for start in (0, 150):
+            names = [f"B{index}" for index in range(start, start + 150)]
+            submeshes.append(make_submesh(
+                skinned=True, positions=SQUARE, indices=SQUARE_INDICES,
+                bones=tuple((name, start + index) for index, name in enumerate(names)),
+                binds={name: bind_of(worlds[name]) for name in names},
+                influences=[((1.0, 0.0, 0.0, 0.0), (149, 0, 0, 0))] * 4,
+            ))
+        _result, glb = self._export("glb_muchos", [(2, b"many", make_model(submeshes)), (1, b"many", make_bod(rig_object(nodes)))])
+        document, _binary = glb
+        self.assertEqual(len(document["skins"]), 1)
+        kinds = [document["accessors"][mesh["primitives"][0]["attributes"]["JOINTS_0"]]["componentType"] for mesh in document["meshes"]]
+        self.assertEqual(kinds, [5121, 5123])
+        self._assert_points(glb_points(glb, "many_01"), [to_gltf(point) for point in SQUARE])
+
+    def _image(self, glb: tuple[dict, bytes], texture: dict) -> tuple[int, int, int, bytes]:
+        """Ancho, alto, tipo de color y filas de la imagen de una textura."""
+        document, binary = glb
+        image = document["images"][document["textures"][texture["index"]]["source"]]
+        self.assertEqual(image["mimeType"], "image/png")
+        view = document["bufferViews"][image["bufferView"]]
+        self.assertNotIn("target", view)
+        return png_contents(binary[view["byteOffset"] : view["byteOffset"] + view["byteLength"]])
+
+    def _textured(self, name: str, materials: dict[str, BodObject], textures: dict[str, bytes], **options: object):
+        """Exporta un cuadrado por material, con esas texturas en su paquete."""
+        model = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material=item) for item in materials])
+        members = [(2, b"square", model)]
+        members += [(5, key.encode(), make_bod(item)) for key, item in materials.items()]
+        members += [(6, key.encode(), item) for key, item in textures.items()]
+        segment = self._segment(name, members)
+        result = export_glb(list_obp_members(segment)[0], [], self._output(f"salida_{name}"), **options)
+        glb = read_glb(result.path.read_bytes())
+        return result, glb, {item["name"]: item for item in glb[0]["materials"]}
+
+    @staticmethod
+    def _material(shader: str, colour: str, normal: str | None = None, **flags: int) -> BodObject:
+        parameters = {"DiffuseMap1": BodObject("TextureParameter", Value=colour)}
+        if normal:
+            parameters["NormalMap1"] = BodObject("TextureParameter", Value=normal)
+        return BodObject("Material", ShaderName=shader, **flags, Parameters=BodMap(parameters))
+
+    def test_materials_carry_their_textures_inside(self) -> None:
+        # Un hueco de media fila en el alfa: en el pelo recorta; en la pared, no.
+        holed = make_dds_file(bc3_block(255, 0, [1] * 8 + [0] * 8, RED565, RED565, [0] * 16), fourcc=b"DXT5")
+        flat = make_dds_file(solid_bc1(0x841F, 1))
+        result, glb, materials = self._textured(
+            "glb_texturas",
+            {
+                "Hair": self._material("d2_character", "Holed", "Flat"),
+                "Wall": self._material("diffspec_norm", "holed", "flat", CullMode=1),
+                "Wing": self._material("d2_character_2sided", "Holed"),
+                "Cloth": self._material("diffspec_norm", "Holed", CullMode=0),
+                "Lost": self._material("diffspec_norm", "nowhere", "nowhere_norm"),
+            },
+            {"Holed": holed, "Flat": flat},
+        )
+        self.assertEqual((result.materials, result.textured), (5, 4))
+        hair, wall, wing, cloth, lost = (materials[name] for name in ("Hair", "Wall", "Wing", "Cloth", "Lost"))
+        self.assertEqual((hair["alphaMode"], hair["alphaCutoff"]), ("MASK", 0.5))
+        self.assertNotIn("alphaMode", wall)
+        self.assertEqual([item.get("doubleSided", False) for item in (hair, wall, wing, cloth, lost)], [False, False, True, True, False])
+        width, height, colour_type, rows = self._image(glb, hair["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertEqual((width, height, colour_type), (4, 4, 6))
+        self.assertEqual((rows[1:5], rows[-4:]), (b"\xff\x00\x00\x00", b"\xff\x00\x00\xff"))
+        _width, _height, colour_type, rows = self._image(glb, wall["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertEqual((colour_type, rows[1:4]), (2, b"\xff\x00\x00"))
+        # Cada imagen va una sola vez por uso: con hueco, opaca y de normales.
+        self.assertEqual(len(glb[0]["images"]), 3)
+        self.assertEqual(hair["normalTexture"], wall["normalTexture"])
+        self.assertEqual(wing["pbrMetallicRoughness"]["baseColorTexture"], hair["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertNotIn("baseColorTexture", lost["pbrMetallicRoughness"])
+        self.assertNotIn("normalTexture", lost)
+
+    def test_a_mask_without_holes_stays_opaque(self) -> None:
+        full = make_dds_file(bc3_block(255, 255, [0] * 16, RED565, RED565, [0] * 16), fourcc=b"DXT5")
+        _result, glb, materials = self._textured("glb_sin_huecos", {"Skin": self._material("d2_character", "Full")}, {"Full": full})
+        self.assertNotIn("alphaMode", materials["Skin"])
+        self.assertEqual(self._image(glb, materials["Skin"]["pbrMetallicRoughness"]["baseColorTexture"])[2], 2)
+
+    def test_an_unreadable_texture_does_not_stop_the_export(self) -> None:
+        result, glb, materials = self._textured(
+            "glb_textura_rota", {"Skin": self._material("d2_character", "Bad", "Bad")}, {"Bad": b"DDS nada"}
+        )
+        self.assertEqual((result.materials, result.textured), (1, 0))
+        self.assertNotIn("images", glb[0])
+        self.assertNotIn("normalTexture", materials["Skin"])
+
+    def test_large_textures_are_reduced(self) -> None:
+        texture = make_dds_file(solid_bc1(0x07E0, 4) + solid_bc1(RED565, 1), width=8, height=8, mipmaps=2)
+        for side, expected in ((8, 8), (4, 4)):
+            with self.subTest(side=side):
+                _result, glb, materials = self._textured(
+                    f"glb_lado_{side}", {"Skin": self._material("diff", "Big")}, {"Big": texture}, max_side=side
+                )
+                self.assertEqual(self._image(glb, materials["Skin"]["pbrMetallicRoughness"]["baseColorTexture"])[0], expected)
+
+    def test_the_progress_grows_with_the_pixels_of_the_textures(self) -> None:
+        seen: list[float] = []
+        self._textured(
+            "glb_progreso",
+            {"A": self._material("diff", "Big", "Small"), "B": self._material("diff", "Big", "Bad")},
+            {
+                "Big": make_dds_file(solid_bc1(RED565, 9), width=12, height=12),
+                "Small": make_dds_file(solid_bc1(RED565, 1)),
+                "Bad": b"DDS nada",
+            },
+            progress=seen.append,
+        )
+        # Primero la lectura; luego 144 píxeles de 160, el resto y la ilegible, que no cuenta.
+        self.assertEqual(len(seen), 4)
+        for got, expected in zip(seen, (0.05, 0.05 + 0.95 * 0.9, 1.0, 1.0)):
+            self.assertAlmostEqual(got, expected)
+
+    def test_a_batch_goes_on_after_a_failure_and_never_steps_on_itself(self) -> None:
+        good = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)] * 2)
+        lonely = BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="elsewhere", MeshID=0)])
+        # El objeto deja fuera la segunda submalla de su modelo: no son lo mismo.
+        statue = BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="wall", MeshID=0)])
+        segment = self._segment("glb_tanda", [(1, b"wall", make_bod(statue)), (1, b"lonely", make_bod(lonely)), (2, b"wall", good)])
+        entries = list_obp_members(segment)
+        for policy, again in (("rename", 2), ("overwrite", 2), ("skip", 0)):
+            with self.subTest(policy=policy):
+                output = self._output(f"salida_glb_tanda_{policy}")
+                log: list[str] = []
+                steps: list[tuple[int, float]] = []
+                batch = export_glbs(
+                    entries, [], output, policy=policy, log=log.append,
+                    progress=lambda position, fraction: steps.append((position, fraction)),
+                )
+                # wall.o3d y wall.2 dan el mismo nombre: el segundo no pisa al primero.
+                self.assertEqual([path.name for path in batch.written], ["wall.glb", "wall_1.glb"])
+                self.assertEqual([entry.name for entry, _error in batch.failed], [entries[1].name])
+                self.assertTrue(any("lonely.o3d was not exported" in line for line in log))
+                self.assertEqual(steps, sorted(steps))
+                self.assertEqual(steps[-1], (2, 1.0))
+                self.assertEqual(len(export_glbs(entries, [], output, policy=policy).written), again)
+
+    def test_a_model_that_its_object_draws_whole_is_not_repeated(self) -> None:
+        square = make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)
+        empty = make_submesh(skinned=False, positions=[], indices=[])
+        # La submalla 1 es el nivel de detalle de la 0, y la 2 está vacía.
+        statue = BodObject("Object3D", Visuals=[
+            BodObject("StaticMeshVisual", MeshName="Wall", MeshID=0, LODMeshID=[0, 1]),
+            BodObject("StaticMeshVisual", MeshName="other", MeshID=0),
+        ])
+        segment = self._segment("glb_entero", [
+            (1, b"wall", make_bod(statue)), (2, b"wall", make_model([square, square, empty])), (2, b"other", make_model([square])),
+        ])
+        members = list_obp_members(segment)
+        log: list[str] = []
+        steps: list[tuple[int, float]] = []
+        batch = export_glbs(
+            members, [], self._output("salida_glb_entero"), log=log.append,
+            progress=lambda position, fraction: steps.append((position, fraction)),
+        )
+        # other.2 también sale en el objeto, pero con otro nombre: se exporta aparte.
+        self.assertEqual([path.name for path in batch.written], ["wall.glb", "other.glb"])
+        self.assertTrue(any(line.startswith("wall.2 is not exported again") for line in log))
+        self.assertIn((1, 1.0), steps)
+        # Pedido él solo, sale como siempre.
+        alone = export_glbs(members[1:2], [], self._output("salida_glb_entero_solo"))
+        self.assertEqual([path.name for path in alone.written], ["wall.glb"])
+
+    def test_a_batch_stops_when_it_is_cancelled(self) -> None:
+        segment = self._segment("glb_cancelado", [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))])
+        output = self._output("salida_glb_cancelado")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(CancelledError):
+            export_glbs(list_obp_members(segment), [], output, cancel=cancel)
+        self.assertFalse(output.exists())
+
+    def test_the_normal_map_points_up_and_recovers_its_blue(self) -> None:
+        def turned(*pixels: tuple[int, int, int]) -> list[tuple[int, ...]]:
+            image = dds.DecodedImage(len(pixels), 1, bytes(value for pixel in pixels for value in pixel), b"\x00" * len(pixels), 0, 1, None)
+            result = gltf_normal_map(image)
+            self.assertIsNone(result.alpha)
+            return [tuple(result.rgb[start : start + 3]) for start in range(0, len(result.rgb), 3)]
+
+        # Liso, con su azul y con el gris de Z2_FlatGray.
+        self.assertEqual(turned((128, 128, 255), (128, 128, 118)), [(128, 127, 255)] * 2)
+        # Hacia abajo en el juego es hacia arriba en glTF, y el rojo no cambia.
+        (red, green, blue), = turned((204, 230, 0))
+        self.assertEqual((red, green), (204, 25))
+        length = math.sqrt(sum((value / 127.5 - 1) ** 2 for value in (red, green, blue)))
+        self.assertAlmostEqual(length, 1.0, places=2)
+        # Lo que no cabe en una normal unitaria se queda sin componente hacia fuera.
+        self.assertEqual(turned((255, 255, 255)), [(255, 0, 128)])
+
+    def test_it_follows_the_policy_for_duplicates_and_leaves_no_partial_file(self) -> None:
+        segment = self._segment("glb_repetido", [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))])
+        entry = list_obp_members(segment)[0]
+        output = self._output("salida_glb_repetido")
+        first = export_glb(entry, [], output).path
+        self.assertEqual(export_glb(entry, [], output).path.name, "wall_1.glb")
+        self.assertEqual(export_glb(entry, [], output, policy="overwrite").path, first)
+        self.assertIsNone(export_glb(entry, [], output, policy="skip"))
+        with mock.patch("darkstractor.export_glb.os.replace", side_effect=OSError), self.assertRaises(OSError):
+            export_glb(entry, [], output)
+        self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["wall.glb", "wall_1.glb"])
+
+
+def pose_glb(glb: tuple[dict, bytes], clip: str, seconds: float) -> tuple[dict, bytes]:
+    """El mismo GLB con sus nodos como los deja un clip en ese instante, según glTF."""
+    document, binary = glb
+    posed = copy.deepcopy(document)
+    animation = next(item for item in document["animations"] if item["name"] == clip)
+    for channel in animation["channels"]:
+        sampler = animation["samplers"][channel["sampler"]]
+        times = [item[0] for item in glb_accessor(glb, sampler["input"])]
+        values = glb_accessor(glb, sampler["output"])
+        assert len(times) == len(values) and times == sorted(set(times))
+        after = next((position for position, time_ in enumerate(times) if time_ > seconds), None)
+        if after is None:
+            value = values[-1]
+        elif after == 0:
+            value = values[0]
+        else:
+            first, second = values[after - 1], values[after]
+            near = (seconds - times[after - 1]) / (times[after] - times[after - 1])
+            if channel["target"]["path"] == "rotation":
+                cosine = sum(a * b for a, b in zip(first, second))
+                angle = math.acos(min(1.0, abs(cosine)))
+                if angle > 1e-6:
+                    left, right = math.sin((1 - near) * angle) / math.sin(angle), math.sin(near * angle) / math.sin(angle)
+                    value = [a * left + b * math.copysign(right, cosine) for a, b in zip(first, second)]
+                else:
+                    value = first
+            else:
+                value = [a * (1 - near) + b * near for a, b in zip(first, second)]
+        posed["nodes"][channel["target"]["node"]][channel["target"]["path"]] = list(value)
+    return posed, binary
+
+
+class GlbAnimationTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
+    INFLUENCES = [((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0))] * 4
+
+    def _animate(self, clips: dict[str, bytes], *, binds: dict | None = None, scale: float = 1.0, members=None, index: int = 0):
+        name = f"glb_{self.id().rsplit('.', 1)[-1]}_{next(self.numbers)}"
+        binds = binds or rig_binds("Head", "Spine")
+        members = members or [
+            (2, b"body", skinned_model(binds, influences=self.INFLUENCES)),
+            (1, b"body", make_bod(rig_object(MOVING_NODES, "body"))),
+        ]
+        segment = self._segment(name, [*members, *((8, clip.encode(), data) for clip, data in clips.items())])
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        result = export_glb(
+            list_obp_members(segment)[index], archives, self._output(f"salida_{name}"),
+            scale=scale, clips=choose_named(["*"], archives),
+        )
+        return result, read_glb(result.path.read_bytes())
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.numbers = itertools.count()
+
+    def _posed(self, **changes: tuple) -> dict[str, tuple]:
+        """Las matrices del esqueleto con esos nodos en otra posición y otro giro."""
+        nodes = []
+        for node in MOVING_NODES:
+            position, rotation = changes.get(node.name, (None, None))
+            nodes.append(replace(node, position=position or node.position, rotation=rotation or node.rotation))
+        return node_transforms(nodes)
+
+    def _assert_pose(self, glb, worlds: dict[str, tuple], binds: dict, places: int = 1) -> None:
+        """Cada vértice, a medias entre la cabeza y la espalda, donde lo pone el juego."""
+        expected = []
+        for point in SQUARE:
+            moved = []
+            for bone in ("Head", "Spine"):
+                values = binds[bone]
+                inverse = tuple(tuple(values[4 * column + row] for column in range(4)) for row in range(4))
+                moved.append(transform_point(multiply(worlds[bone], inverse), point))
+            expected.append(to_gltf(tuple((a + b) / 2 for a, b in zip(*moved))))
+        self._assert_points(glb_points(glb, "body_00"), expected, places)
+
+    def test_a_clip_poses_every_vertex_as_the_game_does(self) -> None:
+        clip = make_anm("Bow", [
+            still_track(MOVING_NODES[2]),
+            AnmKeys("Spine", {0: turn_about(2, 0.0), 30: turn_about(2, 120.0)}, {0: MOVING_NODES[3].position}),
+            AnmKeys("Head", {0: turn_about(0, 0.0)}, {0: (0.0, 1.0, 12.0), 15: (0.0, 1.0, 22.0), 30: (0.0, 1.0, 22.0)}),
+        ], frames=31)
+        poses = {
+            "same_pose": rig_binds("Head", "Spine"),
+            "one_moved": {**rig_binds("Head", shift=4.0), **rig_binds("Spine")},
+            "all_moved": rig_binds("Head", "Spine", shift=40.0),
+        }
+        for label, binds in poses.items():
+            result, glb = self._animate({"bow": clip}, binds=binds)
+            with self.subTest(label):
+                self.assertEqual((result.clips, result.loose_tracks), (1, 0))
+                # En reposo sigue donde estaba, y lleva los nodos de los que cuelga.
+                self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+                self.assertIn("Root", glb_worlds(glb[0]))
+                self.assertEqual("Hat" in glb_worlds(glb[0]), label != "all_moved")
+            for seconds, turn, height in ((0.0, 0.0, 12.0), (0.25, 30.0, 17.0), (0.75, 90.0, 22.0), (1.0, 120.0, 22.0)):
+                with self.subTest(label, seconds=seconds):
+                    worlds = self._posed(Spine=(None, (0.0, 0.0, turn)), Head=((0.0, 1.0, height), (0.0, 0.0, 0.0)))
+                    self._assert_pose(pose_glb(glb, "Bow", seconds), worlds, binds)
+
+    def test_what_a_clip_leaves_out_takes_the_pose_of_the_object(self) -> None:
+        binds = {**rig_binds("Head", shift=40.0), **rig_binds("Spine", shift=15.0)}
+        clips = {
+            "nod": make_anm("Nod", [AnmKeys("Head", {0: turn_about(0, 50.0)}, {0: (0.0, 1.0, 12.0)}, {0: (2.0, 2.0, 2.0)})], frames=1),
+            "turn": make_anm("Turn", [AnmKeys("Spine", {0: turn_about(1, 50.0)}, {0: (0.0, 0.0, 10.0)})], frames=1),
+        }
+        turned = self._posed(Spine=(None, (0.0, 50.0, 0.0)))
+        # La cabeza está modelada en otro sitio, así que también en un clip que no la nombra.
+        _result, glb = self._animate({"turn": clips["turn"]}, binds=binds)
+        self._assert_pose(pose_glb(glb, "Turn", 0.0), turned, binds)
+        _result, glb = self._animate(clips, binds=binds)
+        self._assert_pose(pose_glb(glb, "Turn", 0.0), turned, binds)
+        # Los dos clips llevan los mismos canales: al cambiar de uno a otro no queda nada del anterior.
+        channels = [
+            sorted((channel["target"]["node"], channel["target"]["path"]) for channel in animation["channels"])
+            for animation in glb[0]["animations"]
+        ]
+        self.assertEqual(channels[0], channels[1])
+        self.assertEqual(sum(path == "scale" for _node, path in channels[0]), 1)
+
+    def test_the_motion_of_the_character_is_kept_apart(self) -> None:
+        clip = make_anm("Run", [
+            still_track(MOVING_NODES[4]), AnmKeys("Node Motion", place={0: (0.0, 0.0, 0.0), 30: (10.0, 300.0, 5.0)}),
+        ], frames=31)
+        _result, glb = self._animate({"run": clip}, scale=0.5)
+        names = [glb[0]["nodes"][joint]["name"] for joint in glb[0]["skins"][0]["joints"]]
+        self.assertIn("Node Motion", names)
+        half = glb_worlds(pose_glb(glb, "Run", 0.5)[0])
+        self._assert_points([transform_point(half["Node Motion"], (0.0, 0.0, 0.0))], [to_gltf((2.5, 75.0, 1.25))], 2)
+        # El cuerpo se queda en el sitio, y sin clips ese nodo no sale.
+        self._assert_points([transform_point(half["Root"], (0.0, 0.0, 0.0))], [to_gltf((0.0, 0.0, 15.0))])
+        self.assertNotIn("Node Motion", glb_worlds(self._animate({})[1][0]))
+
+    def test_a_clip_lasts_what_it_says(self) -> None:
+        clips = {
+            "late": make_anm("Late", [AnmKeys("Head", {0: turn_about(2, 0.0), 40: turn_about(2, 80.0)}, {0: (0.0, 1.0, 12.0), 40: (0.0, 1.0, 12.0)})], frames=31),
+            "still": make_anm("Still", [still_track(MOVING_NODES[4])], frames=16),
+        }
+        _result, glb = self._animate(clips)
+        document = glb[0]
+        for animation, seconds in zip(document["animations"], (1.0, 0.5)):
+            inputs = [document["accessors"][sampler["input"]] for sampler in animation["samplers"]]
+            self.assertAlmostEqual(max(item["max"][0] for item in inputs), seconds)
+            for item, sampler in zip(inputs, animation["samplers"]):
+                times = [value[0] for value in glb_accessor(glb, sampler["input"])]
+                self.assertEqual((item["min"], item["max"]), ([times[0]], [times[-1]]))
+                self.assertNotIn("interpolation", sampler)
+        # A los 30 fotogramas de 40, la cabeza ha dado tres cuartas partes del giro.
+        head = next(node for node in pose_glb(glb, "Late", 1.0)[0]["nodes"] if node["name"] == "Head")
+        self.assertAlmostEqual(2 * math.degrees(math.acos(abs(head["rotation"][3]))), 60.0, places=1)
+
+    def test_turns_never_change_sign_between_keys(self) -> None:
+        turns = {frame: turn_about(frame % 2, 40.0 * frame) for frame in range(0, 12)}
+        _result, glb = self._animate({"spin": make_anm("Spin", [AnmKeys("Head", turns, {0: (0.0, 1.0, 12.0)})], frames=12)})
+        animation, = glb[0]["animations"]
+        longest = max(animation["samplers"], key=lambda sampler: glb[0]["accessors"][sampler["output"]]["count"])
+        values = glb_accessor(glb, longest["output"])
+        self.assertEqual(len(values), 12)
+        for first, second in zip(values, values[1:]):
+            self.assertGreaterEqual(sum(a * b for a, b in zip(first, second)), 0.0)
+
+    def test_an_additive_clip_is_laid_over_the_pose_of_the_object(self) -> None:
+        clip = make_anm("Flinch", [AnmKeys("Head", {0: turn_about(0, 25.0)}, {0: (0.0, 0.0, 4.0)})], frames=1, flags=2)
+        _result, glb = self._animate({"flinch": clip})
+        worlds = self._posed()
+        head, spine = MOVING_NODES[4], worlds["Spine"]
+        move = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 16.0), IDENTITY[3])
+        turn = node_matrix(Node("", -1, (0.0, 0.0, 0.0), (25.0, 0.0, 0.0)))
+        own = node_matrix(Node("", -1, (0.0, 0.0, 0.0), head.rotation))
+        worlds["Head"] = multiply(spine, multiply(move, multiply(turn, own)))
+        self._assert_pose(pose_glb(glb, "Flinch", 0.0), worlds, rig_binds("Head", "Spine"))
+
+    def test_the_last_track_of_a_repeated_node_counts(self) -> None:
+        clip = make_anm("Twice", [still_track(MOVING_NODES[4]), AnmKeys("Head", place={0: (0.0, 1.0, 50.0)}), AnmKeys("Nobody")], frames=1)
+        result, glb = self._animate({"twice": clip})
+        head = next(node for node in pose_glb(glb, "Twice", 0.0)[0]["nodes"] if node["name"] == "Head")
+        self._assert_points([head["translation"]], [to_gltf((0.0, 1.0, 50.0))], 2)
+        targets = [(channel["target"]["node"], channel["target"]["path"]) for channel in glb[0]["animations"][0]["channels"]]
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertEqual(result.loose_tracks, 1)
+
+    def test_a_static_object_moves_with_its_nodes(self) -> None:
+        door = BodObject(
+            "Object3D",
+            Skeleton=rig_object(MOVING_NODES).properties["Skeleton"],
+            Visuals=[BodObject("StaticMeshVisual", MeshName="door", MeshID=0, RefNode="Head")],
+        )
+        members = [
+            (1, b"door", make_bod(door)),
+            (2, b"door", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])),
+        ]
+        clip = make_anm("Open", [
+            AnmKeys("Head", {0: turn_about(2, 0.0), 30: turn_about(2, 90.0)}, {0: (0.0, 1.0, 12.0)}),
+            AnmKeys("Node Motion", place={0: (0.0, 0.0, 0.0), 30: (0.0, 0.0, 80.0)}),
+        ], frames=31)
+        result, glb = self._animate({"open": clip}, members=members)
+        motion = glb_worlds(pose_glb(glb, "Open", 0.5)[0])["Node Motion"]
+        self._assert_points([transform_point(motion, (0.0, 0.0, 0.0))], [to_gltf((0.0, 0.0, 40.0))])
+        self.assertEqual((result.clips, result.joints), (1, 0))
+        world = self._posed(Head=(None, (0.0, 0.0, 45.0)))["Head"]
+        self._assert_points(glb_points(pose_glb(glb, "Open", 0.5), "Head"), [to_gltf(transform_point(world, point)) for point in SQUARE], 1)
+
+    def test_a_piece_follows_the_hand_of_who_carries_it(self) -> None:
+        clip = make_anm("Swing", [
+            still_track(MOVING_NODES[2]),
+            AnmKeys("Spine", {0: turn_about(2, 0.0), 30: turn_about(2, 120.0)}, {0: MOVING_NODES[3].position}),
+            still_track(MOVING_NODES[4]),
+        ], frames=31)
+        hero = (1, b"hero", make_bod(rig_object(MOVING_NODES)))
+        world = self._posed(Spine=(None, (0.0, 0.0, 60.0)))["Hat"]
+        expected = [to_gltf(transform_point(world, point)) for point in SQUARE]
+        for label, binds in (("only a piece", None), ("with a handle", rig_binds("Head", shift=40.0))):
+            with self.subTest(label):
+                result, glb = self._animate({"swing": clip}, members=[*pieces_of("Hat", binds=binds), hero])
+                self.assertEqual((result.rig.name, result.clips, result.loose_parts), ("hero", 1, 0))
+                self._assert_points(glb_points(pose_glb(glb, "Swing", 0.5), "tool_00"), expected, 1)
+
+    def test_only_the_models_a_clip_fits_carry_it(self) -> None:
+        wall = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])
+        clip = make_anm("Nod", [still_track(MOVING_NODES[4])], frames=1)
+        segment = self._segment("glb_tanda_animada", [
+            (2, b"body", skinned_model(rig_binds("Head"))), (2, b"wall", wall),
+            (1, b"rig", make_bod(rig_object(MOVING_NODES))), (8, b"nod", clip),
+        ])
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        models = list_obp_members(segment)[:2]
+        found = [(clip.name, size) for part in find_animations(models, archives) for clip, size in part]
+        self.assertEqual([name for name, _size in found], ["Nod"])
+        self.assertGreater(found[0][1], 0)
+        chosen = [clip for part in find_animations(models, archives) for clip, _size in part]
+        log: list[str] = []
+        output = self._output("salida_glb_tanda_animada")
+        batch = export_glbs(models, archives, output, clips=choose_among(chosen), log=log.append)
+        counts = [len(read_glb(path.read_bytes())[0].get("animations", [])) for path in batch.written]
+        self.assertEqual(counts, [1, 0])
+        self.assertIn("body.2 carries 1 animations", log)
+        self.assertTrue(any(line.startswith("wall.2 carries no animations") for line in log))
+
+
+def animated_sample(name: str) -> Archive:
+    """Un contenedor con un modelo con huesos, su esqueleto y dos animaciones."""
+    source = SCRATCH / f"{name}.upak"
+    clips = [
+        (8, clip.encode(), make_anm(clip, [still_track(MOVING_NODES[4])], frames=31, flags=flags))
+        for clip, flags in (("Nod", 0), ("Wink", 2))
+    ]
+    source.write_bytes(
+        make_obp([(2, b"body", skinned_model(rig_binds("Head"))), (1, b"rig", make_bod(rig_object(MOVING_NODES))), *clips])
+    )
+    segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+    return Archive("media.upak", source, "upak", [segment], note="note.manifest")
+
+
+def glb_sample(name: str) -> Archive:
+    """Un contenedor con un modelo, un objeto sin mallas a mano y una textura."""
+    source = SCRATCH / f"{name}.upak"
+    source.write_bytes(
+        make_obp(
+            [
+                (1, b"lonely", make_bod(BodObject("Object3D", Visuals=[BodObject("StaticMeshVisual", MeshName="elsewhere", MeshID=0)]))),
+                (2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])),
+                (6, b"paint", make_dds_file(solid_bc1(RED565, 1))),
+            ]
+        )
+    )
+    segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+    return Archive("media.upak", source, "upak", [segment], note="note.manifest")
+
+
+class GlbCommandTests(LanguageMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.archive = glb_sample("glb_orden")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        self.output = SCRATCH / "salida_glb_orden"
+        shutil.rmtree(self.output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.output, ignore_errors=True)
+
+    def _run(self, *argv: str, command: str = "glb") -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        output = ["--output", str(self.output)] if command == "glb" else []
+        with mock.patch.object(cli, "scan_game", return_value=[self.archive]):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = cli.main(["--lang", "en", command, *output, *argv])
+                except SystemExit as stop:
+                    code = stop.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_exports_what_matches_and_tells_what_it_could_not(self) -> None:
+        code, out, _err = self._run("--filter", "glb_orden", "--scale", "0.5")
+        self.assertEqual(code, 0)
+        written = list(self.output.rglob("*"))
+        self.assertEqual([path.name for path in written if path.is_file()], ["wall.glb"])
+        self.assertIn("lonely.o3d was not exported", out)
+        self.assertIn("GLB wall.glb: 0 of 1 materials with texture", out)
+        self.assertIn("Done: 1 files", out)
+        glb = read_glb(written[-1].read_bytes())
+        self.assertEqual(glb_points(glb, "wall_00")[0], (0.5, 2.5, -0.5))
+
+    def test_lists_the_animations_and_exports_those_asked_for(self) -> None:
+        self.archive = animated_sample("glb_orden_animada")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        code, out, _err = self._run("--filter", "glb_orden", command="clips")
+        self.assertEqual(code, 0)
+        header, *rows = out.splitlines()
+        self.assertEqual(header, "[media/glb_orden_animada/body.2]")
+        self.assertEqual([row.split()[0] for row in rows], ["Nod", "Wink"])
+        self.assertIn("1.00 s  glb_orden_animada", rows[0])
+        self.assertTrue(rows[1].endswith("(additive)"))
+        for argv, expected in ((("--clips", "nod"), ["Nod"]), (("--clips", "n*", "--clips", "w*"), ["Nod", "Wink"]), ((), [])):
+            with self.subTest(argv):
+                code, out, _err = self._run("--filter", "glb_orden", "--inner-filter", "body", "--overwrite", *argv)
+                self.assertEqual(code, 0)
+                written, = self.output.rglob("*.glb")
+                document, _binary = read_glb(written.read_bytes())
+                self.assertEqual([item["name"] for item in document.get("animations", [])], expected)
+                self.assertEqual("animations" in out, bool(expected))
+
+    def test_duplicates_are_renamed_or_overwritten(self) -> None:
+        for argv, expected in (((), 1), ((), 2), (("--overwrite",), 2)):
+            self._run("--filter", "glb_orden", "--inner-filter", "WALL", *argv)
+            self.assertEqual(len(list(self.output.rglob("*.glb"))), expected)
+
+    def test_errors_end_with_code_2(self) -> None:
+        cases = {
+            "no .2 or .o3d matches": ("--filter", "glb_orden", "--inner-filter", "paint"),
+            "no model could be exported (1 failed)": ("--filter", "glb_orden", "--inner-filter", "lonely"),
+            "greater than 0": ("--filter", "glb_orden", "--scale", "0"),
+            "invalid choice": ("--filter", "glb_orden", "--texture-size", "777"),
+        }
+        for message, argv in cases.items():
+            with self.subTest(message):
+                code, _out, err = self._run(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+        code, _out, err = self._run("--filter", "glb_orden", command="clips")
+        self.assertEqual(code, 2)
+        self.assertIn("no animation fits", err)
+
+
+class ExportWindowTests(LanguageMixin, unittest.TestCase):
+    """El botón «Exportar GLB…», de la lista al archivo. Se saltan si no hay Tk."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.appdata = SCRATCH / "appdata_exportar"
+        self.output = SCRATCH / "salida_exportar"
+        for folder in (self.appdata, self.output):
+            shutil.rmtree(folder, ignore_errors=True)
+            self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.archive = glb_sample("glb_ventana")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        patches = [
+            mock.patch.dict(os.environ, {"APPDATA": str(self.appdata)}),
+            mock.patch("darkstractor.gui.looks_like_game", return_value=False),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        messages = mock.patch("darkstractor.gui.messagebox")
+        self.messagebox = messages.start()
+        self.addCleanup(messages.stop)
+        from darkstractor.gui import DarkstractorApp
+
+        try:
+            self.app = DarkstractorApp("en")
+        except tk.TclError as error:
+            self.skipTest(f"Tk no disponible: {error}")
+        self.addCleanup(self._close)
+        self.app.output_var.set(str(self.output))
+        self._open(self.archive)
+
+    def _open(self, archive: Archive) -> None:
+        """Abre el único paquete de un contenedor."""
+        self.app._load_archives([archive])
+        # La selección del contenedor llega como evento: después, cerraría el paquete.
+        self.app.update()
+        self.app.entry_tree.selection_set("0")
+        self.app.explore_selected()
+
+    def _close(self) -> None:
+        if self.app.worker:
+            self.app.worker.join(10)
+        self.app.update_idletasks()
+        # Los temporizadores pendientes protestan si la ventana ya no existe.
+        for timer in self.app.tk.splitlist(self.app.tk.call("after", "info")):
+            self.app.after_cancel(timer)
+        self.app._on_close()
+
+    def _wait(self) -> None:
+        limit = time.monotonic() + 10
+        while str(self.app.export_button.cget("state")) == "disabled" and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(str(self.app.export_button.cget("state")), "normal")
+
+    def _dialog(self) -> ExportDialog:
+        return next(child for child in self.app.winfo_children() if isinstance(child, ExportDialog))
+
+    def _choose(self, *names: str) -> None:
+        wanted = [str(index) for index, entry in enumerate(self.app.visible_entries) if entry.name.rsplit("/", 1)[-1] in names]
+        self.app.entry_tree.selection_set(wanted)
+        self.app.export_selected()
+
+    def test_the_viewer_draws_the_pieces_in_their_place(self) -> None:
+        entry = self.app.visible_entries[0]
+        with (
+            mock.patch.object(self.app, "_viewer"),
+            mock.patch("darkstractor.gui.load_scene") as load,
+            mock.patch("darkstractor.gui.place_parts") as place,
+            mock.patch("darkstractor.gui.load_textures"),
+        ):
+            self.app._load_model(entry)
+            self.app.model_thread.join(10)
+        place.assert_called_once_with(load.return_value, entry, self.app.archives)
+        # Lo que se leyó no es un modelo de verdad: que no llegue al visor.
+        while not self.app.messages.empty():
+            self.app.messages.get()
+
+    def test_exports_the_selected_model_with_the_chosen_scale(self) -> None:
+        self._choose("wall.2", "paint.dds")
+        dialog = self._dialog()
+        dialog.scale_var.set("nada")
+        dialog.accept()
+        self.assertIn("greater than 0", dialog.error_var.get())
+        self.assertTrue(dialog.winfo_exists())
+        dialog.scale_var.set("0,5")
+        dialog.side_box.current(0)
+        dialog.accept()
+        self.assertEqual(str(self.app.export_button.cget("state")), "disabled")
+        self._wait()
+        written, = self.output.rglob("*.glb")
+        self.assertEqual(glb_points(read_glb(written.read_bytes()), "wall_00")[0], (0.5, 2.5, -0.5))
+        self.assertEqual(self.app.status_var.get(), "Export finished")
+        self.assertIn("Files written: 1", self.messagebox.showinfo.call_args.args[1])
+        self.assertIn("1 selected entries are neither", self.app.log_window.get("1.0", "end"))
+        # Las opciones se recuerdan para la próxima vez.
+        with mock.patch.object(self.app, "destroy"):
+            self.app._on_close()
+        saved = load_settings(self.appdata / "Darkstractor" / "config.json")
+        self.assertEqual((saved["glb_scale"], saved["glb_texture_side"]), (0.5, 512))
+
+    def _animated_dialog(self, name: str) -> ExportDialog:
+        """El diálogo de un modelo con animaciones, cuando ya las ha encontrado."""
+        archive = animated_sample(name)
+        self.addCleanup(archive.path.unlink, missing_ok=True)
+        self._open(archive)
+        self._choose("body.2")
+        dialog = self._dialog()
+        limit = time.monotonic() + 10
+        while dialog._searching and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(dialog.found_var.get(), "2 that fit")
+        return dialog
+
+    def _rows(self, dialog: ExportDialog) -> list[str]:
+        tree = dialog.tree
+        return [tree.item(row, "text") for parent in tree.get_children() for row in (parent, *tree.get_children(parent))]
+
+    def test_the_animations_are_ticked_in_a_list_that_can_be_filtered(self) -> None:
+        dialog = self._animated_dialog("glb_ventana_lista")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (2)", "☐ Nod", "☐ Wink  (additive)"])
+        self.assertIn("None chosen", dialog.chosen_var.get())
+        dialog.filter_var.set("wi")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (1)", "☐ Wink  (additive)"])
+        # «Todas» son las que se ven, y lo marcado sigue así al quitar el filtro.
+        dialog.all_button.invoke()
+        dialog.filter_var.set("")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (2)", "☐ Nod", "☑ Wink  (additive)"])
+        self.assertIn("1 chosen, about", dialog.chosen_var.get())
+        package, = dialog.tree.get_children()
+        dialog._toggle(package)
+        self.assertEqual([text[0] for text in self._rows(dialog)], ["☑"] * 3)
+        dialog._toggle(package)
+        self.assertEqual(dialog.chosen, set())
+
+    def test_the_ticked_animations_go_into_the_file(self) -> None:
+        dialog = self._animated_dialog("glb_ventana_clips")
+        first = dialog.tree.get_children(dialog.tree.get_children()[0])[0]
+        dialog.tree.focus(first)
+        dialog._on_space(None)
+        dialog.accept()
+        self._wait()
+        written, = self.output.rglob("*.glb")
+        document, _binary = read_glb(written.read_bytes())
+        self.assertEqual([item["name"] for item in document["animations"]], ["Nod"])
+        self.assertIn("body.2 carries 1 animations", self.app.log_window.get("1.0", "end"))
+
+    def test_a_search_that_fails_says_why_and_lets_export(self) -> None:
+        with mock.patch("darkstractor.gui.find_animations", side_effect=OSError("disk gone")):
+            self._choose("wall.2")
+            dialog = self._dialog()
+            limit = time.monotonic() + 10
+            while dialog._searching and time.monotonic() < limit:
+                self.app.update()
+                time.sleep(0.01)
+        self.assertIn("disk gone", dialog.error_var.get())
+        self.assertEqual(dialog.found_var.get(), "None that fits")
+        dialog.accept()
+        self._wait()
+        self.assertEqual(len(list(self.output.rglob("*.glb"))), 1)
+
+    def test_closing_the_window_stops_the_search(self) -> None:
+        seen: list[threading.Event] = []
+
+        def endless(_entries, _archives, *, cancel):
+            seen.append(cancel)
+            while not cancel.wait(0.01):
+                yield []
+
+        with mock.patch("darkstractor.gui.find_animations", side_effect=endless):
+            self._choose("wall.2")
+            dialog = self._dialog()
+            self.assertIn("Looking for", dialog.found_var.get())
+            dialog.destroy()
+        self.assertTrue(seen[0].is_set())
+
+    def test_opening_a_package_keeps_saying_what_it_holds(self) -> None:
+        status = self.app.status_var.get()
+        self.assertIn("internal resources", status)
+        limit = time.monotonic() + 0.4
+        while time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(self.app.status_var.get(), status)
+        # El filtro sigue refrescando la lista al dejar de escribir.
+        self.app.filter_var.set("wall")
+        limit = time.monotonic() + 5
+        while len(self.app.visible_entries) != 1 and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(len(self.app.visible_entries), 1)
+
+    def test_a_failure_among_several_is_counted(self) -> None:
+        self._choose("wall.2", "lonely.o3d")
+        self._dialog().accept()
+        self._wait()
+        text = self.messagebox.showwarning.call_args.args[1]
+        self.assertIn("Files written: 1", text)
+        self.assertIn("Not exported: 1", text)
+
+    def test_the_only_model_that_fails_says_why(self) -> None:
+        self._choose("lonely.o3d")
+        self._dialog().accept()
+        self._wait()
+        self.assertIn("no mesh to draw", self.messagebox.showerror.call_args.args[1])
+
+    def test_without_a_model_it_explains_where_they_are(self) -> None:
+        self._choose("paint.dds")
+        self.assertIn(".o3d objects", self.messagebox.showinfo.call_args.args[1])
+        self.assertFalse(any(isinstance(child, ExportDialog) for child in self.app.winfo_children()))
+
+    def test_cancelling_leaves_no_file_and_says_so(self) -> None:
+        started, release = threading.Event(), threading.Event()
+
+        def slow(entries, *_args, cancel, progress, **_options):
+            progress(0, 0.5)
+            started.set()
+            release.wait(10)
+            raise CancelledError(t("error.export_cancelled"))
+
+        with mock.patch("darkstractor.gui.export_glbs", side_effect=slow):
+            self._choose("wall.2")
+            self._dialog().accept()
+            self.assertTrue(started.wait(10))
+            self.app._refresh_progress()
+            self.assertEqual(self.app.status_var.get(), "50.0%  •  wall.2  (1 of 1)")
+            self.app.cancel()
+            self.app._refresh_progress()
+            # El progreso ya no tapa el aviso de que se está cancelando.
+            self.assertIn("Cancelling", self.app.status_var.get())
+            release.set()
+            self._wait()
+        self.assertEqual(self.app.status_var.get(), "Export cancelled")
+
+    def test_the_filter_still_fits_in_the_narrowest_window(self) -> None:
+        self.app.geometry("940x620")
+        for code in SUPPORTED_LANGUAGES:
+            with self.subTest(language=code):
+                set_language(code)
+                self.app._apply_language()
+                self.app.update()
+                self.assertGreaterEqual(self.app.filter_label.winfo_width(), self.app.filter_label.winfo_reqwidth())
+                self.assertGreater(self.app.filter_entry.winfo_width(), 50)
+
+    def test_the_viewer_exports_what_it_shows(self) -> None:
+        self.app.model_entry = next(entry for entry in self.app.visible_entries if entry.name.endswith("wall.2"))
+        window = self.app._viewer()
+        self.assertEqual(window.export_button.cget("text"), "Export GLB…")
+        window.export_button.invoke()
+        dialog = next(child for child in window.winfo_children() if isinstance(child, ExportDialog))
+        dialog.accept()
+        self.assertEqual(str(window.export_button.cget("state")), "disabled")
+        self._wait()
+        self.assertEqual(str(window.export_button.cget("state")), "normal")
+        self.assertEqual([path.name for path in self.output.rglob("*.glb")], ["wall.glb"])
 
 
 class SceneTests(LanguageMixin, unittest.TestCase):
@@ -2057,6 +3843,25 @@ class TextureLookupTests(LanguageMixin, unittest.TestCase):
         found = load_textures(scene, members[0], archives, TextureOptions(False, 2048))
         self.assertEqual(found.found, 1)
         self.assertEqual(found.by_material["base_maska01"].data[:3], b"\xff\x00\x00")
+
+    def test_the_normal_map_only_comes_when_asked_for(self) -> None:
+        _segment, members = self._package(
+            "texturas_normales",
+            [
+                (2, b"death_head", self._model()),
+                (5, b"Base_MaskA01", make_bod(sample_material())),
+                (6, b"Base_Mask_Diff", make_dds_file(solid_bc1(RED565, 1))),
+                (6, b"base_mask_norm", make_dds_file(solid_bc1(0x841F, 1))),
+            ],
+        )
+        scene = load_scene(members[0])
+        found = find_textures(scene, members[0], [])
+        self.assertEqual(sorted(found.files), ["base_mask_diff"])
+        self.assertIsNone(found.materials["base_maska01"].normal)
+        found = find_textures(scene, members[0], [], normals=True)
+        self.assertEqual(sorted(found.files), ["base_mask_diff", "base_mask_norm"])
+        look = found.materials["base_maska01"]
+        self.assertEqual((look.colour, look.normal, look.cutout, look.two_sided), ("base_mask_diff", "base_mask_norm", True, False))
 
 
 class CliColumnsTests(LanguageMixin, unittest.TestCase):
