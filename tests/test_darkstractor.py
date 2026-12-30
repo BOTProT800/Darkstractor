@@ -7,6 +7,7 @@ import ast
 import collections
 import contextlib
 import copy
+import gc
 import io
 import itertools
 import json
@@ -130,6 +131,24 @@ class LanguageMixin:
     def tearDown(self) -> None:
         set_language(self._previous_language)
         super().tearDown()
+
+
+class WindowMixin:
+    """Recoge en este hilo lo que dejan las ventanas de cada test.
+
+    Tcl aborta el proceso entero si un intérprete se borra desde otro hilo, y eso
+    hacía el recolector de Python cuando le tocaba pasar en el de una búsqueda.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # La primera limpieza que se apunta es la última en correr.
+        self.addCleanup(self._collect_windows)
+
+    def _collect_windows(self) -> None:
+        for name in ("app", "root", "window"):
+            self.__dict__.pop(name, None)
+        gc.collect()
 
 
 def make_dds_file(
@@ -1019,7 +1038,7 @@ class TranslationCatalogTests(unittest.TestCase):
                     self.assertRegex(zh_hans.MESSAGES[key], ideograph)
 
 
-class FontTests(unittest.TestCase):
+class FontTests(WindowMixin, unittest.TestCase):
     """Cada idioma usa sus familias, y si no están instaladas, las de siempre."""
 
     INSTALLED = frozenset({"Segoe UI", "Segoe UI Semibold", "Cascadia Mono", "Microsoft YaHei UI"})
@@ -3462,7 +3481,7 @@ class GlbCommandTests(LanguageMixin, unittest.TestCase):
         self.assertIn("no animation fits", err)
 
 
-class ExportWindowTests(LanguageMixin, unittest.TestCase):
+class ExportWindowTests(WindowMixin, LanguageMixin, unittest.TestCase):
     """El botón «Exportar GLB…», de la lista al archivo. Se saltan si no hay Tk."""
 
     def setUp(self) -> None:
@@ -3600,9 +3619,18 @@ class ExportWindowTests(LanguageMixin, unittest.TestCase):
         window = self.app._viewer()
         window.deiconify()
         window.geometry("%dx%d" % window.minsize())
+        # La lista de huesos, como cuando ya está abierta y se busca otro esqueleto.
+        window.show_bones = window.finding_bones = True
+        panel = window.bone_list
         for code in SUPPORTED_LANGUAGES:
             set_language(code)
             self.app._apply_language()
+            with self.subTest(language=code):
+                panel.count_label.configure(text=t("viewer.bones", shown=621, total=621))
+                window.update()
+                for widget in (panel.count_label, panel.whole_check):
+                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                self.assertGreater(panel.tree.winfo_height(), 60)
             for key in ("viewer.show_bones", "viewer.hide_bones", "viewer.finding_bones"):
                 for textures in ("viewer.show_textures", "viewer.hide_textures"):
                     with self.subTest(language=code, bones=key, textures=textures):
@@ -3850,7 +3878,7 @@ def boned_square(*nodes: Node, used: str | None = "Tip") -> Scene:
     return scene
 
 
-class ViewerTests(LanguageMixin, unittest.TestCase):
+class ViewerTests(WindowMixin, LanguageMixin, unittest.TestCase):
     """Necesitan un contexto de OpenGL: se saltan si este equipo no lo da."""
 
     def setUp(self) -> None:
@@ -3933,15 +3961,155 @@ class ViewerTests(LanguageMixin, unittest.TestCase):
 
     def test_a_line_joins_each_bone_to_the_one_it_hangs_from(self) -> None:
         skeleton = scene_skeleton(boned_square(), None, [])
-        data, lines, points = viewer3d.bone_arrays(skeleton)
-        vertices = [(item[:3], item[3:]) for item in struct.iter_unpack("<6f", data)]
-        self.assertEqual((lines, points, len(vertices)), (2, 2, 4))
+        bones = viewer3d.bone_arrays(skeleton, skeleton.shown)
+        vertices = [(item[:3], item[3:]) for item in struct.iter_unpack("<6f", bones.data)]
+        self.assertEqual((bones.lines, bones.points, bones.chosen, len(vertices)), (2, 2, 0, 4))
         root, tip = (0.0, 0.0, 3.0), (0.5, 0.0, 4.5)
         self.assertEqual([place for place, _colour in vertices], [root, tip, root, tip])
         # La línea va del color del que cuelga, y el usado se pinta el último.
         for (_place, got), wanted in zip(vertices, [viewer3d.USED_BONE_COLOUR] * 2 + [viewer3d.OTHER_BONE_COLOUR, viewer3d.USED_BONE_COLOUR]):
             for a, b in zip(got, wanted):
                 self.assertAlmostEqual(a, b, places=6)
+
+    def _bone_rows(self, parent: str = "") -> list[tuple[str, str]]:
+        """Cada fila de la lista de huesos, de arriba abajo, con el nombre de su padre."""
+        tree = self.window.bone_list.tree
+        above = tree.item(parent, "text") if parent else ""
+        return [pair for row in tree.get_children(parent) for pair in ((tree.item(row, "text"), above), *self._bone_rows(row))]
+
+    def test_the_bones_are_listed_as_a_tree_and_the_box_brings_the_rest(self) -> None:
+        still, panel = (0.0, 0.0, 0.0), self.window.bone_list
+        tree = {"Root": -1, "Idle": 0, "Tip": 0, "Camera": -1}
+        scene = boned_square(*(Node(name, parent, (0.0, 0.0, 2.0), still) for name, parent in tree.items()))
+        scene.parts[1].node = "Camera"
+        self._show_boned(scene)
+        # Con los huesos ocultos, el panel queda como siempre: solo las piezas.
+        self.assertEqual(len(self.window.side.panes()), 1)
+        self.window.toggle_bones()
+        self.window.update()
+        self.assertGreater(panel.winfo_height(), self.window.side.sashpos(0))
+        few = [("Root", ""), ("Tip", "Root"), ("Camera", "")]
+        self.assertEqual((self._bone_rows(), panel.count_label.cget("text")), (few, "BONES (3 of 4)"))
+        before = self.window.bones
+        panel.whole_check.invoke()
+        everything = [("Root", ""), ("Idle", "Root"), ("Tip", "Root"), ("Camera", "")]
+        self.assertEqual((self._bone_rows(), panel.count_label.cget("text")), (everything, "BONES (4 of 4)"))
+        self.assertEqual([row for row in "0123" if panel.tree.item(row, "tags")], ["0", "1"])
+        self.assertEqual(self.window.bones.points, before.points + 1)
+        # Al quitar los demás se pierde lo elegido, si era uno de ellos.
+        panel.tree.selection_set("1")
+        self.window.update()
+        self.assertEqual((panel.chosen, self.window.bones.chosen), (1, 1))
+        panel.whole_check.invoke()
+        self.assertEqual((panel.chosen, self._bone_rows()), (None, few))
+        self.assertEqual(self.window.bones, before)
+        self.window.toggle_bones()
+        self.assertEqual(len(self.window.side.panes()), 1)
+
+    def test_the_choice_survives_the_language_but_not_another_model(self) -> None:
+        still, panel = (0.0, 0.0, 0.0), self.window.bone_list
+        chain = [Node(f"B{number}", number - 1, (0.0, 0.0, 0.1), still) for number in range(60)]
+        self._show_boned(boned_square(*chain, used="B59"))
+        self.window.toggle_bones()
+        self.window.update()
+        panel.tree.selection_set("50")
+        panel.tree.see("50")
+        self.window.update()
+        self.assertGreater(panel.tree.yview()[0], 0.0)
+        set_language("es")
+        self.window.apply_language()
+        self.window.update()
+        self.assertEqual((panel.chosen, panel.tree.selection()), (50, ("50",)))
+        self.assertEqual(panel.count_label.cget("text"), "HUESOS (60 de 60)")
+        self.assertEqual(panel.whole_check.cget("text"), "Esqueleto entero")
+        self._show_boned(boned_square(*chain, used="B59"))
+        self.window.update()
+        self.assertEqual((panel.chosen, panel.tree.selection(), self.window.bones.chosen), (None, (), 0))
+        self.assertEqual((panel.tree.yview()[0], panel.tree.xview()[0]), (0.0, 0.0))
+
+    def test_the_chosen_bone_stands_out_with_what_it_hangs_from_and_what_hangs_from_it(self) -> None:
+        still = (0.0, 0.0, 0.0)
+        places = {"Root": -1, "Spine": 0, "Arm": 1, "Hand": 2, "Finger": 3, "Leg": 0}
+        nodes = [Node(name, parent, (0.4, 0.0, 0.3) if parent >= 0 else (-1.0, 0.0, 4.4), still) for name, parent in places.items()]
+        scene = boned_square(*nodes, used="Hand")
+        skeleton = scene_skeleton(scene, None, [])
+        everything = range(len(nodes))
+        bones = viewer3d.bone_arrays(skeleton, everything, 2)
+        self.assertEqual((bones.lines, bones.points, bones.chosen), (10, 5, 1))
+        colours = [tuple(round(value, 2) for value in item[3:]) for item in struct.iter_unpack("<6f", bones.data)]
+        # Lo que cuelga manda sobre si el modelo lo usa, y la cadena se pinta la última.
+        wanted = [viewer3d.OTHER_BONE_COLOUR] + [viewer3d.BELOW_BONE_COLOUR] * 2 + [viewer3d.ABOVE_BONE_COLOUR] * 2
+        self.assertEqual(colours[:10:2], wanted)
+        self.assertEqual(colours[10:], [*wanted, viewer3d.CHOSEN_BONE_COLOUR])
+        self.window.show(scene)
+        self.window.set_skeleton(scene, skeleton)
+        self.window.toggle_bones()
+        self.window.bone_list.tree.selection_set("2")
+        pixels = self._pixels()
+        for colour in (viewer3d.ABOVE_BONE_COLOUR, viewer3d.BELOW_BONE_COLOUR):
+            self.assertGreater(self._painted(pixels, colour), 5)
+        # Su punto es más ancho que los demás, que no llegan a 30 píxeles.
+        width, height = self.window.surface.winfo_width(), self.window.surface.winfo_height()
+        x, y = map(round, self.window._on_screen(skeleton.origin(2), width, height))
+        rows = [3 * ((height - 1 - line) * width + x - 7) for line in range(y - 7, y + 8)]
+        self.assertGreater(self._painted(b"".join(pixels[row : row + 45] for row in rows), viewer3d.CHOSEN_BONE_COLOUR), 45)
+        self.window.bone_list.tree.selection_set(())
+        self.assertEqual(self._painted(self._pixels(), viewer3d.CHOSEN_BONE_COLOUR), 0)
+
+    def _written(self, pixels: bytes, bone: float) -> list[int]:
+        """Las columnas con texto blanco, contadas desde el centro del hueso elegido."""
+        width = self.window.surface.winfo_width()
+        white = [place % width - bone for place in range(len(pixels) // 3) if pixels[3 * place : 3 * place + 3] == b"\xff" * 3]
+        return sorted(round(column) for column in white if abs(column) > viewer3d.CHOSEN_POINT_SIZE / 2 + 1)
+
+    def test_the_name_of_the_chosen_bone_goes_on_the_side_where_it_fits(self) -> None:
+        skeleton = self._show_boned(boned_square())
+        self.window.toggle_bones()
+        self.window.bone_list.tree.selection_set("1")
+        self.window.update()
+        size = width, height = self.window.surface.winfo_width(), self.window.surface.winfo_height()
+        margin = viewer3d.NAME_GAP + viewer3d.NAME_MARGIN[0]
+        wide = self.window.name_font.measure("Tip")
+        per_pixel = 2 * self.window.distance * math.tan(math.radians(viewer3d.FIELD_OF_VIEW / 2)) / height
+        for target, side in ((20, 1), (width - 20, -1)):
+            with self.subTest(side=side):
+                # Se arrima el hueso a un borde, corrigiendo lo que cambia la perspectiva.
+                for _ in range(4):
+                    self.window._draw()
+                    # Tras dibujar, las matrices activas son las de los huesos.
+                    bone, _y = self.window._on_screen(skeleton.origin(1), *size)
+                    self.window.pan = (self.window.pan[0] + (target - bone) * per_pixel, 0.0)
+                self.window.redraw()
+                pixels = self._pixels()
+                self.assertAlmostEqual(bone, target, delta=2)
+                columns = [side * column for column in self._written(pixels, bone)]
+                self.assertGreater(len(columns), 20)
+                self.assertGreaterEqual(min(columns), margin - 1)
+                self.assertLessEqual(max(columns), margin + wide + 1)
+        # El hueso sale de la vista, y con él su nombre.
+        self.window.pan = (3 * self.window.radius, 0.0)
+        self.window.redraw()
+        pixels = self._pixels()
+        self.assertIsNone(self.window._on_screen(skeleton.origin(1), *size))
+        self.assertEqual(self._painted(pixels, viewer3d.CHOSEN_BONE_COLOUR), 0)
+
+    def test_a_name_at_the_edge_of_the_view_is_not_cut(self) -> None:
+        name, size = "Bone_WithQuiteALongNameIndeed_01", (400, 300)
+        wide = self.window.name_font.measure(name) + 2 * viewer3d.NAME_MARGIN[0]
+        for x, y in ((0.0, 0.0), (399.0, 0.0), (0.0, 299.0), (399.0, 299.0), (200.0, 150.0)):
+            with self.subTest(x=x, y=y):
+                left, top, right, bottom = self.window._name_box(name, (x, y), *size)
+                self.assertEqual(right - left, wide)
+                self.assertTrue(0 <= left and right <= size[0] and 0 <= top and bottom <= size[1])
+
+    def test_nothing_covers_the_view_and_takes_its_clicks(self) -> None:
+        # El nombre lo escribe OpenGL: un widget encima se quedaría los clics y la rueda.
+        self._show_boned(boned_square())
+        self.window.toggle_bones()
+        self.window.bone_list.tree.selection_set("1")
+        self.window.update()
+        self.assertEqual(self.window.bone_list.chosen, 1)
+        self.assertEqual(self.window.surface.winfo_children(), [])
 
     def test_hiding_the_bones_gives_back_the_same_image(self) -> None:
         g = self.window.context.gl
@@ -3965,14 +4133,19 @@ class ViewerTests(LanguageMixin, unittest.TestCase):
                         self.window.toggle_wireframe()
                     self.window.bones_button.invoke()
                     shown = self._pixels()
+                    # Con uno elegido se dibujan además su punto y su nombre.
+                    self.window.bone_list.tree.selection_set("1")
+                    self.assertNotEqual(self._pixels(), shown)
                     self.window.bones_button.invoke()
                     self.assertEqual(self._pixels(), plain)
+                    self.window.bone_list.tree.selection_set(())
                     self.assertGreater(self._painted(shown, viewer3d.USED_BONE_COLOUR), 30)
                     self.assertGreater(self._painted(shown, viewer3d.OTHER_BONE_COLOUR), 5)
                     # El modelo se atenúa: lo más claro se acerca al fondo, que tiene 15 de rojo.
+                    # El margen es para el OpenGL por software, que redondea peor.
                     brightest = max(plain[0::3])
                     dimmed = collections.Counter(new for old, new in zip(plain[0::3], shown[0::3]) if old == brightest)
-                    self.assertAlmostEqual(dimmed.most_common(1)[0][0], 0.6 * brightest + 0.4 * 15, delta=1.5)
+                    self.assertAlmostEqual(dimmed.most_common(1)[0][0], 0.6 * brightest + 0.4 * 15, delta=3)
 
     def test_a_skeleton_much_larger_than_the_model_is_drawn_whole(self) -> None:
         # Mirando hacia +Y, el nodo está 300 radios por detrás y algo más arriba.

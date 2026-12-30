@@ -26,10 +26,13 @@ OpenGL, los bytes de la textura se sueltan.
 Los huesos se dibujan encima del modelo: una línea de cada padre a su hijo y un
 punto en cada hueso, sin prueba de profundidad para que la malla no los tape.
 Antes se atenúa el modelo con un triángulo del color del fondo que cubre la
-vista, y así no hay transparencias que ordenar. Los vértices se montan al llegar
-el esqueleto y no en cada fotograma. La raíz puede estar a cientos de veces el
-radio del modelo: por eso los huesos llevan su propia proyección, con la misma
-apertura y el plano lejano mucho más atrás, y no cuentan al encuadrar.
+vista, y así no hay transparencias que ordenar. La raíz puede estar a cientos de
+veces el radio del modelo: por eso los huesos llevan su propia proyección, con la
+misma apertura y el plano lejano mucho más atrás, y no cuentan al encuadrar.
+
+Qué huesos se ven y cuál está elegido lo dice la lista de al lado (ver
+`bone_list.py`). Los vértices se montan cuando cambia algo de eso, y no en cada
+fotograma. El nombre del elegido lo escribe también OpenGL.
 """
 
 from __future__ import annotations
@@ -38,11 +41,16 @@ import ctypes
 import math
 import struct
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from tkinter import font as tkfont
 from tkinter import ttk
+from typing import NamedTuple
 
 from . import gl
+from .bone_list import BoneList
 from .export_glb import SceneSkeleton
+from .fonts import LATIN
+from .formats.object3d import Vector
 from .i18n import t
 from .scene import Scene
 from .textures import COMPRESSED_MAX_SIDE, CUTOUT_THRESHOLD, TextureImage, TextureOptions, TextureSet
@@ -59,12 +67,22 @@ ZOOM_STEP = 0.85
 CHECKED, UNCHECKED = "☑", "☐"
 SOLID_COLOUR = (0.78, 0.78, 0.76)
 WIRE_COLOUR = (0.55, 0.85, 0.65)
-#: Los huesos que usa el modelo y los que solo tienen alguno de esos debajo.
+#: Los huesos que usa el modelo y los demás.
 USED_BONE_COLOUR = (0.36, 0.80, 0.98)
 OTHER_BONE_COLOUR = (0.45, 0.50, 0.58)
+#: El elegido, de quién cuelga hasta la raíz y lo que cuelga de él.
+CHOSEN_BONE_COLOUR = (1.0, 1.0, 1.0)
+ABOVE_BONE_COLOUR = (1.0, 0.85, 0.35)
+BELOW_BONE_COLOUR = (1.0, 0.50, 0.25)
 #: En píxeles.
 BONE_LINE_WIDTH = 2.0
 BONE_POINT_SIZE = 6.0
+CHOSEN_POINT_SIZE = 11.0
+#: El nombre del hueso elegido: su letra, en puntos, lo que lo separa del centro
+#: del hueso y los márgenes de su recuadro, en píxeles.
+NAME_SIZE = 10
+NAME_GAP = 10
+NAME_MARGIN = (8, 4)
 #: Cuánto tapa al modelo el triángulo que lo atenúa bajo los huesos.
 VEIL_OPACITY = 0.4
 #: Ese triángulo, en coordenadas de recorte: la vista es el cuadrado de -1 a 1.
@@ -73,27 +91,49 @@ _VEIL = struct.pack("<9f", -1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0)
 _BONE_FLOATS = 6
 
 
-def bone_arrays(skeleton: SceneSkeleton) -> tuple[bytes, int, int]:
-    """Los huesos a la vista, como vértices para ``glDrawArrays``.
+class BoneArrays(NamedTuple):
+    """Los huesos que se dibujan, como vértices para ``glDrawArrays``."""
 
-    Van primero los extremos de las líneas, de dos en dos, y después los puntos;
-    los dos números dicen cuántos vértices hay de cada cosa. Una línea lleva el
-    color del hueso que cuelga. En cada grupo, los que usa el modelo van al
-    final: sin prueba de profundidad, lo último que se pinta queda encima.
+    #: OpenGL los lee en cada fotograma: hay que mantener vivos estos bytes.
+    data: bytes = b""
+    #: Cuántos vértices hay de cada cosa, en este orden: los extremos de las
+    #: líneas, de dos en dos, los puntos y el hueso elegido, que va aparte.
+    lines: int = 0
+    points: int = 0
+    chosen: int = 0
+
+
+def bone_arrays(skeleton: SceneSkeleton, visible: Collection[int], chosen: int | None = None) -> BoneArrays:
+    """Monta los huesos ``visible``, con el elegido resaltado.
+
+    Una línea lleva el color del hueso que cuelga. Sin prueba de profundidad, lo
+    último que se pinta queda encima: tanto las líneas como los puntos van de lo
+    que menos importa a lo que más.
     """
+    layers = [
+        (visible, OTHER_BONE_COLOUR),
+        (skeleton.used, USED_BONE_COLOUR),
+    ]
+    if chosen is not None:
+        layers.append((skeleton.below(chosen), BELOW_BONE_COLOUR))
+        layers.append((skeleton.above(chosen) | {chosen}, ABOVE_BONE_COLOUR))
+    #: La capa de cada hueso es la última en la que está.
+    layer = {position: number for number, (members, _colour) in enumerate(layers) for position in members}
     lines: list[float] = []
     points: list[float] = []
-    for used, colour in ((False, OTHER_BONE_COLOUR), (True, USED_BONE_COLOUR)):
-        for position in sorted(skeleton.shown):
-            if (position in skeleton.used) != used:
-                continue
-            here = (*skeleton.origin(position), *colour)
-            parent = skeleton.joints[position].parent
-            if parent >= 0:
-                lines.extend((*skeleton.origin(parent), *colour, *here))
-            points.extend(here)
-    values = lines + points
-    return struct.pack(f"<{len(values)}f", *values), len(lines) // _BONE_FLOATS, len(points) // _BONE_FLOATS
+    for position in sorted(visible, key=lambda item: (layer[item], item)):
+        colour = layers[layer[position]][1]
+        here = skeleton.origin(position)
+        parent = skeleton.joints[position].parent
+        if parent >= 0:
+            lines += (*skeleton.origin(parent), *colour, *here, *colour)
+        if position != chosen:
+            points += (*here, *colour)
+    last = [] if chosen is None else [*skeleton.origin(chosen), *CHOSEN_BONE_COLOUR]
+    values = [*lines, *points, *last]
+    return BoneArrays(
+        struct.pack(f"<{len(values)}f", *values), *(len(group) // _BONE_FLOATS for group in (lines, points, last))
+    )
 
 
 class ModelWindow(tk.Toplevel):
@@ -123,11 +163,10 @@ class ModelWindow(tk.Toplevel):
         self.skeleton: SceneSkeleton | None = None
         self.finding_bones = False
         self.show_bones = False
-        #: Lo que dio `bone_arrays`. OpenGL lee esos bytes en cada fotograma: hay
-        #: que mantenerlos vivos.
-        self.bone_data = b""
-        self.bone_line_vertices = 0
-        self.bone_points = 0
+        self.bones = BoneArrays()
+        #: La letra del nombre: escribe OpenGL y con esta se mide. Los huesos se
+        #: llaman en ASCII, así que vale la misma en todos los idiomas.
+        self.name_font = tkfont.Font(self, family=LATIN.regular, size=NAME_SIZE)
         self.yaw = DEFAULT_YAW
         self.pitch = DEFAULT_PITCH
         self.distance = 10.0
@@ -163,12 +202,18 @@ class ModelWindow(tk.Toplevel):
         side = ttk.Frame(body, style="Panel.TFrame", padding=(8, 0, 0, 0))
         body.add(self.surface, weight=4)
         body.add(side, weight=1)
+        # Las piezas arriba y, solo mientras se ven los huesos, su lista debajo.
+        self.side = ttk.Panedwindow(side, orient="vertical")
+        self.side.pack(fill="both", expand=True)
+        upper = ttk.Frame(self.side, style="Panel.TFrame")
+        self.side.add(upper, weight=1)
+        self.bone_list = BoneList(self.side, on_change=self._change_bones)
 
-        self.parts_label = ttk.Label(side, style="Section.TLabel")
+        self.parts_label = ttk.Label(upper, style="Section.TLabel")
         self.parts_label.pack(anchor="w", pady=(0, 6))
-        parts_frame = ttk.Frame(side, style="Panel.TFrame")
+        parts_frame = ttk.Frame(upper, style="Panel.TFrame")
         parts_frame.pack(fill="both", expand=True)
-        self.parts = ttk.Treeview(parts_frame, columns=("vertices", "triangles"), show="tree headings", selectmode="browse")
+        self.parts = ttk.Treeview(parts_frame, columns=("vertices", "triangles"), show="tree headings", selectmode="browse", height=4)
         self.parts.column("#0", width=210)
         self.parts.column("vertices", width=70, anchor="e")
         self.parts.column("triangles", width=70, anchor="e")
@@ -213,6 +258,7 @@ class ModelWindow(tk.Toplevel):
             text=t("viewer.hide_textures" if self.show_textures else "viewer.show_textures")
         )
         self._update_bones_button()
+        self.bone_list.apply_language()
         self.export_button.configure(text=t("gui.export_glb"))
         self.hint_label.configure(text=t("viewer.hint"))
         self.parts_label.configure(text=t("viewer.parts"))
@@ -229,8 +275,16 @@ class ModelWindow(tk.Toplevel):
         if self.finding_bones:
             text = t("viewer.finding_bones")
         else:
-            text = t("viewer.hide_bones" if self.show_bones and self.bone_points else "viewer.show_bones")
-        self.bones_button.configure(text=text, state="normal" if self.bone_points else "disabled")
+            text = t("viewer.hide_bones" if self.show_bones and self.bones.data else "viewer.show_bones")
+        self.bones_button.configure(text=text, state="normal" if self.bones.data else "disabled")
+        # Mientras se busca el esqueleto de otro modelo, la lista se queda en su
+        # sitio, vacía: si se quitara, el panel daría un salto cada vez.
+        wanted = self.show_bones and (self.finding_bones or bool(self.bones.data))
+        present = str(self.bone_list) in map(str, self.side.panes())
+        if wanted and not present:
+            self.side.add(self.bone_list, weight=2)
+        elif present and not wanted:
+            self.side.forget(self.bone_list)
 
     def _update_title(self) -> None:
         name = self.scene.name if self.scene else ""
@@ -292,6 +346,8 @@ class ModelWindow(tk.Toplevel):
         g.glTexEnvi(gl.GL_TEXTURE_ENV, gl.GL_TEXTURE_ENV_MODE, gl.GL_MODULATE)
         g.glAlphaFunc(gl.GL_GREATER, CUTOUT_THRESHOLD)
         g.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+        self._letters = self.context.letters(LATIN.regular, round(self.winfo_fpixels(f"{NAME_SIZE}p")))
+        g.glListBase(self._letters)
         self._compressed_upload = None
         if "GL_EXT_texture_compression_s3tc" in self.context.extensions:
             self._compressed_upload = self.context.compressed_tex_image_2d()
@@ -343,9 +399,14 @@ class ModelWindow(tk.Toplevel):
             return
         self.finding_bones = False
         self.skeleton = skeleton
-        if skeleton is not None:
-            self.bone_data, self.bone_line_vertices, self.bone_points = bone_arrays(skeleton)
+        self.bone_list.show(skeleton)
+        self._change_bones()
         self._update_bones_button()
+
+    def _change_bones(self) -> None:
+        """Monta de nuevo lo que se dibuja: es otro modelo, otro filtro u otro hueso elegido."""
+        if self.skeleton is not None:
+            self.bones = bone_arrays(self.skeleton, self.bone_list.visible, self.bone_list.chosen)
         self.redraw()
 
     def _forget_scene(self) -> None:
@@ -362,8 +423,8 @@ class ModelWindow(tk.Toplevel):
         self.material_textures = {}
         self.textures = None
         self.skeleton = None
-        self.bone_data = b""
-        self.bone_line_vertices = self.bone_points = 0
+        self.bones = BoneArrays()
+        self.bone_list.show(None)
         self.scene = None
 
     def _upload_textures(self, textures: TextureSet | None) -> None:
@@ -594,7 +655,7 @@ class ModelWindow(tk.Toplevel):
             self._draw_parts()
         g.glDisable(gl.GL_TEXTURE_2D)
         g.glDisable(gl.GL_ALPHA_TEST)
-        if self.show_bones and self.bone_points:
+        if self.show_bones and self.bones.data:
             self._draw_bones(width, height)
         context.swap()
 
@@ -684,20 +745,89 @@ class ModelWindow(tk.Toplevel):
         g.glLineWidth(BONE_LINE_WIDTH)
         g.glPointSize(BONE_POINT_SIZE)
         g.glEnableClientState(gl.GL_COLOR_ARRAY)
-        start, stride = gl.address(self.bone_data), 4 * _BONE_FLOATS
+        bones = self.bones
+        start, stride = gl.address(bones.data), 4 * _BONE_FLOATS
         g.glVertexPointer(3, gl.GL_FLOAT, stride, start)
         g.glColorPointer(3, gl.GL_FLOAT, stride, start + 12)
-        g.glDrawArrays(gl.GL_LINES, 0, self.bone_line_vertices)
-        g.glDrawArrays(gl.GL_POINTS, self.bone_line_vertices, self.bone_points)
+        g.glDrawArrays(gl.GL_LINES, 0, bones.lines)
+        g.glDrawArrays(gl.GL_POINTS, bones.lines, bones.points)
+        g.glPointSize(CHOSEN_POINT_SIZE)
+        g.glDrawArrays(gl.GL_POINTS, bones.lines + bones.points, bones.chosen)
 
         g.glDisableClientState(gl.GL_COLOR_ARRAY)
         g.glDisableClientState(gl.GL_VERTEX_ARRAY)
+        if bones.chosen:
+            self._draw_bone_name(width, height)
+
         g.glPointSize(1.0)
         g.glLineWidth(1.0)
         g.glDisable(gl.GL_POINT_SMOOTH)
         g.glDisable(gl.GL_LINE_SMOOTH)
         g.glDisable(gl.GL_BLEND)
         g.glEnable(gl.GL_DEPTH_TEST)
+
+    def _on_screen(self, point: Vector, width: int, height: int) -> tuple[float, float] | None:
+        """El píxel de la vista en el que cae un punto, o ``None`` si queda fuera.
+
+        Usa las matrices activas, que tras `_draw_bones` son las de los huesos.
+        """
+        vector = [*point, 1.0]
+        for name in (gl.GL_MODELVIEW_MATRIX, gl.GL_PROJECTION_MATRIX):
+            matrix = gl.floats(*[0.0] * 16)
+            self.context.gl.glGetFloatv(name, matrix)
+            # Los 16 valores vienen por columnas.
+            vector = [sum(matrix[4 * column + row] * vector[column] for column in range(4)) for row in range(4)]
+        x, y, _z, w = vector
+        if w <= 0 or max(abs(x), abs(y)) > w:
+            return None
+        return (1 + x / w) * width / 2, (1 - y / w) * height / 2
+
+    def _name_box(self, name: str, spot: tuple[float, float], width: int, height: int) -> tuple[int, int, int, int]:
+        """El recuadro del nombre: a la derecha del hueso, o a la izquierda si ahí no cabe."""
+        x, y = map(round, spot)
+        wide = self.name_font.measure(name) + 2 * NAME_MARGIN[0]
+        high = self.name_font.metrics("linespace") + 2 * NAME_MARGIN[1]
+        left = x + NAME_GAP
+        if left + wide > width:
+            left = max(x - NAME_GAP - wide, 0)
+        top = max(min(y - high // 2, height - high), 0)
+        return left, top, left + wide, top + high
+
+    def _draw_bone_name(self, width: int, height: int) -> None:
+        """Escribe el nombre junto al hueso elegido, si está a la vista.
+
+        Lo escribe OpenGL y no un widget de Tk puesto encima: una ventana no se
+        mueve en el mismo instante en que cambia el fotograma, y al girar se
+        veía parpadear.
+        """
+        chosen = self.bone_list.chosen
+        name = self.skeleton.joints[chosen].name
+        spot = self._on_screen(self.skeleton.origin(chosen), width, height)
+        if spot is None or not name or not self._letters:
+            return
+        left, top, right, bottom = self._name_box(name, spot, width, height)
+        g = self.context.gl
+        g.glMatrixMode(gl.GL_PROJECTION)
+        g.glPushMatrix()
+        g.glLoadIdentity()
+        # Un píxel por unidad y la Y hacia abajo, como en Tk.
+        g.glOrtho(0.0, width, height, 0.0, -1.0, 1.0)
+        g.glMatrixMode(gl.GL_MODELVIEW)
+        g.glPushMatrix()
+        g.glLoadIdentity()
+        g.glColor3f(*_CLEAR)
+        g.glRectf(left, top, right, bottom)
+        # El texto toma el color que haya al fijar su posición, y la posición se
+        # redondea hacia abajo: medio píxel la aleja de los errores de cálculo.
+        g.glColor3f(*CHOSEN_BONE_COLOUR)
+        baseline = top + NAME_MARGIN[1] + self.name_font.metrics("ascent")
+        g.glRasterPos2f(left + NAME_MARGIN[0] + 0.5, baseline - 0.5)
+        text = name.encode("ascii", "replace")
+        g.glCallLists(len(text), gl.GL_UNSIGNED_BYTE, gl.address(text))
+        g.glPopMatrix()
+        g.glMatrixMode(gl.GL_PROJECTION)
+        g.glPopMatrix()
+        g.glMatrixMode(gl.GL_MODELVIEW)
 
     def destroy(self) -> None:
         if self._redraw_pending is not None:

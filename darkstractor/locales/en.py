@@ -119,6 +119,8 @@ MESSAGES: dict[str, str] = {
     "viewer.hide_bones": "Hide bones",
     "viewer.show_bones": "Show bones",
     "viewer.finding_bones": "Looking for bones…",
+    "viewer.bones": "BONES ({shown} of {total})",
+    "viewer.whole_skeleton": "Whole skeleton",
     "viewer.textures": "{found} of {total} materials with texture",
     "viewer.hint": "Left button: rotate  •  Right button: pan  •  Wheel: zoom",
     "viewer.parts": "PARTS",

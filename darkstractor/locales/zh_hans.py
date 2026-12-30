@@ -140,6 +140,8 @@ MESSAGES: dict[str, str] = {
     "viewer.hide_bones": "隐藏骨骼",
     "viewer.show_bones": "显示骨骼",
     "viewer.finding_bones": "正在查找骨骼…",
+    "viewer.bones": "骨骼（{shown} / {total}）",
+    "viewer.whole_skeleton": "完整骨架",
     "viewer.textures": "{found} / {total} 个材质有纹理",
     "viewer.hint": "左键：旋转  •  右键：平移  •  滚轮：缩放",
     "viewer.parts": "部件",

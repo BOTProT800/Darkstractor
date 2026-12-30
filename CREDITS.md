@@ -488,7 +488,11 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   smoothed edges end up in alpha; 4.1.6, the blending that uses it and that also dims the model;
   4.1.5, that without the depth test the depth buffer is not written either; and 2.11, that
   whatever falls outside the clip volume is cut or discarded, which is why the bones have a
-  projection of their own.
+  projection of their own. For the name of the chosen bone: chapter 6 and section 2.10.2, that
+  `GetFloatv` gives the matrices, by columns, with which its place in the view is worked out; 2.12
+  and 3.7, that a bitmap takes the colour that was set when its raster position was, starts at
+  that position rounded down, and is not drawn at all if it falls outside the view; and 5.4, how
+  `CallLists` turns the codes of a text into display lists.
 
 ### Khronos OpenGL Registry and EXT_texture_compression_s3tc
 
@@ -520,8 +524,10 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Source:** Microsoft Learn, the pages for `PIXELFORMATDESCRIPTOR`, `ChoosePixelFormat`,
   `SetPixelFormat`, `SwapBuffers`, `wglCreateContext`, `wglMakeCurrent` and
   `wglGetProcAddress` under https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
-  (all reachable and on topic, checked 2026-11-27). The layout of `PIXELFORMATDESCRIPTOR`, the
-  `PFD_*` flags and the OpenGL 1.1 constants were also read from the Windows SDK headers
+  (all reachable and on topic, checked 2026-11-27), and the one for `wglUseFontBitmapsW` with the
+  example in https://learn.microsoft.com/en-us/windows/win32/opengl/drawing-text-in-a-double-buffered-opengl-window
+  (checked 2026-12-30). The layout of `PIXELFORMATDESCRIPTOR`, the `PFD_*` flags, the parameters
+  of `CreateFontW` and the OpenGL 1.1 constants were also read from the Windows SDK headers
   installed on the development machine (`um/wingdi.h` and `um/gl/GL.h`, SDK 10.0.26100.0).
 - **License:** **the license of the documentation has not been verified**; the pages showed no
   license footer. `GL.h` carries a Silicon Graphics notice that forbids copying the file: it was
@@ -539,7 +545,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   `wgl*` functions in `opengl32`), that a window's pixel format can be set only once — which
   is why the viewer throws away its window when the context fails — that the pixel format has
   to be chosen before `wglCreateContext`, and that functions beyond OpenGL 1.1 are reached
-  through `wglGetProcAddress` with a context current.
+  through `wglGetProcAddress` with a context current. Also how to write in the view:
+  `wglUseFontBitmapsW` makes one display list per letter out of the font selected in the device
+  context, and `glListBase` and `glCallLists` draw a text with them.
 
 ## History
 

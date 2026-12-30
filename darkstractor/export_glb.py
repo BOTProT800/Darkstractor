@@ -175,6 +175,21 @@ class SceneSkeleton:
         x, y, z, _last = (row[3] for row in self.joints[position].world)
         return x, y, z
 
+    def above(self, position: int) -> set[int]:
+        """De quién cuelga un nodo, hasta la raíz."""
+        found: set[int] = set()
+        while (position := self.joints[position].parent) >= 0:
+            found.add(position)
+        return found
+
+    def below(self, position: int) -> set[int]:
+        """Lo que cuelga de un nodo, directamente o de otro que cuelga de él."""
+        found = {position}
+        for other, joint in enumerate(self.joints):
+            if joint.parent in found:
+                found.add(other)
+        return found - {position}
+
 
 def _bind_matrix(matrix: Matrix, scale: float) -> list[float]:
     """Una matriz del juego con los ejes de glTF, en sus 16 valores por columnas."""

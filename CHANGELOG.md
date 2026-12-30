@@ -51,6 +51,10 @@ of the tree at commit `839467e`.
   without bones, such as doors, chests and constructs, show the nodes that move their pieces. The
   skeleton is looked for once the model is on screen, so it opens as fast as before: the first one
   of a session takes about two seconds, and the rest, a few hundredths.
+- With the bones on view, a list under the parts shows them as a tree, with how many there are.
+  **Whole skeleton** adds the ones that the model does not use, in grey, both to the list and to
+  the view. Choosing a bone marks it in white with its name beside it, and paints in yellow what
+  it hangs from, up to the root, and in orange what hangs from it.
 - Each release on GitHub now shows Darkstractor's license, which until now only the repository
   page did: the notes end with a License section that names the MIT License and links to its
   text, and `LICENSE.txt` is attached next to `Darkstractor.exe`.

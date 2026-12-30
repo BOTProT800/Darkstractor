@@ -55,6 +55,8 @@ GL_CW = 0x0900
 GL_SMOOTH = 0x1D01
 GL_PROJECTION = 0x1701
 GL_MODELVIEW = 0x1700
+GL_MODELVIEW_MATRIX = 0x0BA6
+GL_PROJECTION_MATRIX = 0x0BA7
 GL_LINE = 0x1B01
 GL_FILL = 0x1B02
 GL_POINT_SMOOTH = 0x0B10
@@ -96,6 +98,11 @@ _PFD_DRAW_TO_WINDOW = 0x00000004
 _PFD_SUPPORT_OPENGL = 0x00000020
 _PFD_TYPE_RGBA = 0
 _PFD_MAIN_PLANE = 0
+
+_FW_NORMAL = 400
+_DEFAULT_CHARSET = 1
+#: Letras de las que `Context.letters` hace un mapa de bits: las de ASCII.
+_LETTERS = 128
 
 #: Nombre que da Microsoft a su OpenGL por software.
 SOFTWARE_RENDERER = "GDI Generic"
@@ -148,6 +155,7 @@ _GL_FUNCTIONS = {
     "glBindTexture": (None, _enum, ctypes.c_uint),
     "glBlendFunc": (None, _enum, _enum),
     "glCallList": (None, ctypes.c_uint),
+    "glCallLists": (None, _int, _enum, _pointer),
     "glClear": (None, ctypes.c_uint),
     "glClearColor": (None, _float, _float, _float, _float),
     "glColor3f": (None, _float, _float, _float),
@@ -170,23 +178,28 @@ _GL_FUNCTIONS = {
     "glGenLists": (ctypes.c_uint, _int),
     "glGenTextures": (None, _int, ctypes.POINTER(ctypes.c_uint)),
     "glGetError": (_enum,),
+    "glGetFloatv": (None, _enum, ctypes.POINTER(_float)),
     "glGetIntegerv": (None, _enum, ctypes.POINTER(_int)),
     "glGetString": (ctypes.c_char_p, _enum),
     "glLightModelfv": (None, _enum, ctypes.POINTER(_float)),
     "glLightModeli": (None, _enum, _int),
     "glLightfv": (None, _enum, _enum, ctypes.POINTER(_float)),
     "glLineWidth": (None, _float),
+    "glListBase": (None, ctypes.c_uint),
     "glLoadIdentity": (None,),
     "glMatrixMode": (None, _enum),
     "glMultMatrixf": (None, ctypes.POINTER(_float)),
     "glNewList": (None, ctypes.c_uint, _enum),
     "glNormalPointer": (None, _enum, _int, _pointer),
+    "glOrtho": (None, _double, _double, _double, _double, _double, _double),
     "glPixelStorei": (None, _enum, _int),
     "glPointSize": (None, _float),
     "glPolygonMode": (None, _enum, _enum),
     "glPopMatrix": (None,),
     "glPushMatrix": (None,),
+    "glRasterPos2f": (None, _float, _float),
     "glReadPixels": (None, _int, _int, _int, _int, _enum, _enum, _pointer),
+    "glRectf": (None, _float, _float, _float, _float),
     "glRotatef": (None, _float, _float, _float, _float),
     "glShadeModel": (None, _enum),
     "glTexCoordPointer": (None, _int, _enum, _int, _pointer),
@@ -229,6 +242,14 @@ class Library:
         self.wglDeleteContext = self._bind(self.opengl32, "wglDeleteContext", _int, _pointer)
         self.wglMakeCurrent = self._bind(self.opengl32, "wglMakeCurrent", _int, _pointer, _pointer)
         self.wglGetProcAddress = self._bind(self.opengl32, "wglGetProcAddress", _pointer, ctypes.c_char_p)
+        self.CreateFontW = self._bind(
+            self.gdi32, "CreateFontW", _pointer, *[_int] * 5, *[ctypes.c_uint32] * 8, ctypes.c_wchar_p
+        )
+        self.SelectObject = self._bind(self.gdi32, "SelectObject", _pointer, _pointer, _pointer)
+        self.DeleteObject = self._bind(self.gdi32, "DeleteObject", _int, _pointer)
+        self.wglUseFontBitmapsW = self._bind(
+            self.opengl32, "wglUseFontBitmapsW", _int, _pointer, *[ctypes.c_uint32] * 3
+        )
         for name, (result, *arguments) in _GL_FUNCTIONS.items():
             setattr(self, name, self._bind(self.opengl32, name, result, *arguments))
 
@@ -332,6 +353,25 @@ class Context:
         """``glCompressedTexImage2D`` si el controlador la ofrece, si no ``None``."""
         found = self.procedure("glCompressedTexImage2D", "glCompressedTexImage2DARB")
         return _COMPRESSED_TEX_IMAGE(found) if found and _COMPRESSED_TEX_IMAGE else None
+
+    def letters(self, family: str, pixels: int) -> int:
+        """Una fuente de Windows lista para escribir con ella en la vista.
+
+        Hace una *display list* con el mapa de bits de cada letra ASCII. Con el
+        número que devuelve en ``glListBase``, el código de cada letra es el de
+        su lista, y ``glCallLists`` escribe un texto entero. Es 0 si no se pudo.
+        """
+        base = self.gl.glGenLists(_LETTERS)
+        if not base:
+            return 0
+        font = self.gl.CreateFontW(
+            -pixels, 0, 0, 0, _FW_NORMAL, 0, 0, 0, _DEFAULT_CHARSET, 0, 0, 0, 0, family
+        )
+        previous = self.gl.SelectObject(self.hdc, font)
+        done = self.gl.wglUseFontBitmapsW(self.hdc, 0, _LETTERS, base)
+        self.gl.SelectObject(self.hdc, previous)
+        self.gl.DeleteObject(font)
+        return base if done else 0
 
     def release(self) -> None:
         if self.hglrc:

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 
+from .bone_list import INDENT
 from .clips import Clip, choose_among
 from .errors import CancelledError, DarkstractorError
 from .export_dialog import ExportDialog
@@ -171,6 +172,10 @@ class DarkstractorApp(tk.Tk):
         style.map("TCheckbutton", background=[("active", "#111317")])
         style.configure("Treeview", background="#171b20", fieldbackground="#171b20", foreground="#dfe3ea", rowheight=28, borderwidth=0)
         style.map("Treeview", background=[("selected", "#6d4cc2")], foreground=[("selected", "white")])
+        # La lista de huesos va más apretada que las demás: es un árbol muy hondo.
+        style.configure("Bones.Treeview", rowheight=22, indent=INDENT)
+        style.configure("Panel.TCheckbutton", background="#1a1e24")
+        style.map("Panel.TCheckbutton", background=[("active", "#1a1e24")])
         style.configure("Treeview.Heading", background="#242a33", foreground="#cdd2dc", font=self.fonts.heading, relief="flat")
         style.map("Treeview.Heading", background=[("active", "#303744")])
         style.configure("TNotebook", background="#111317", borderwidth=0)
