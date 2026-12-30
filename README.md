@@ -42,6 +42,9 @@ out into the output folder you pick, and the game files are left exactly as they
   through `ctypes`: rotate, pan and zoom with the mouse, solid or wireframe, and every part can
   be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node,
   and every material wears its colour texture, found through its `.bmat`.
+- Shows in that viewer the bones of a model and which one each of them hangs from: drawn over the
+  model, even where the mesh would hide them, and listed as a tree. Objects without bones, such as
+  doors, chests and constructs, show the nodes that move their pieces.
 - Includes search, multiple selection, cancellation and safe policies for duplicate files.
 - Interface, command line and messages in English, Spanish or Simplified Chinese, switchable
   while it runs.
@@ -79,7 +82,11 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
    at up to 2048 px. A model or an object opens in the 3D viewer: the left button rotates it,
    the right button pans, the wheel zooms, **Frame** brings it back into view, **Wireframe**
    shows its triangles, **Hide textures** leaves it in plain grey, and each part on the right
-   can be ticked off to hide it.
+   can be ticked off to hide it. **Show bones** dims it, draws its bones on top and lists them
+   under the parts. Click a bone, in the view or in the list, to see its name, in yellow what it
+   hangs from and in orange what hangs from it; a click away from all of them clears the choice.
+   The list starts with the bones that the model uses and the ones above them;
+   **Whole skeleton** adds the rest, in grey.
 6. Choose the output folder and press **Extract selection**.
 7. To take a character, a weapon or an object to Blender with its skeleton and textures, select
    its `.o3d` or its `.2` — several at once if you like — and press **Export GLB…**, in the list
@@ -199,6 +206,12 @@ out.
   has no S3TC, the textures are decoded in Python at up to 512 px, as in the preview. The first
   model whose material or texture lives in another package builds a name index of the whole
   installation, which takes a second or two.
+- The viewer only shows the bones, in their rest pose: it does not move them, nor tell how much
+  each one pulls on the mesh. They come from the same skeleton as those of the GLB, so what is said
+  below about how it is chosen goes for the viewer too. In a construct every piece hangs straight
+  from the root, because the game has it so. Twenty objects have no bone or node to show, and in
+  them the button stays disabled. The first skeleton of a session takes about two seconds to find,
+  but the model does not wait for it.
 - The extraction writes models as `.2` and as OBJ, in their rest pose: OBJ has no skeleton, so
   bones and weights are not carried over. Static meshes are written in the space of the node they
   hang from, as the `.2` stores them: a model made of several pieces that its `.o3d` moves into

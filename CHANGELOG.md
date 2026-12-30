@@ -44,6 +44,19 @@ of the tree at commit `839467e`.
   Death. At rest every model stays where it was.
 - Several models can be exported at once: one that fails is reported in the log and does not stop
   the rest, and a `.2` that its `.o3d` already carries whole is not exported twice.
+- The 3D viewer shows the bones of a model and which one each of them hangs from. The new **Show
+  bones** button dims the model and draws them over it, even where the mesh would hide them: a line
+  from each bone to the ones that hang from it, and a point on each. The bones that the model uses
+  are blue; the ones that only have some of those below them, up to the root, are grey. Objects
+  without bones, such as doors, chests and constructs, show the nodes that move their pieces. The
+  skeleton is looked for once the model is on screen, so it opens as fast as before: the first one
+  of a session takes about two seconds, and the rest, a few hundredths.
+- With the bones on view, a list under the parts shows them as a tree, with how many there are.
+  **Whole skeleton** adds the ones that the model does not use, in grey, both to the list and to
+  the view. Choosing a bone, in the list or with a click in the view, marks it in white with its
+  name beside it, and paints in yellow what it hangs from, up to the root, and in orange what
+  hangs from it. A click away from every bone clears the choice, and dragging still turns the
+  model.
 - Each release on GitHub now shows Darkstractor's license, which until now only the repository
   page did: the notes end with a License section that names the MIT License and links to its
   text, and `LICENSE.txt` is attached next to `Darkstractor.exe`.
@@ -54,6 +67,8 @@ of the tree at commit `839467e`.
   the narrowest window now that there is one more.
 - When OpenGL is not available, the viewer suggests exporting the model to GLB instead of
   extracting it to get its OBJ.
+- The 3D viewer can be made no narrower than 660 px, instead of 560, so that its bar holds the new
+  button in every language.
 
 ### Fixed
 

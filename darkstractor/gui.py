@@ -11,10 +11,19 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 
+from .bone_list import INDENT
 from .clips import Clip, choose_among
 from .errors import CancelledError, DarkstractorError
 from .export_dialog import ExportDialog
-from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs, find_animations, place_parts
+from .export_glb import (
+    TEXTURE_MAX_SIDE,
+    GlbBatch,
+    SceneSkeleton,
+    export_glbs,
+    find_animations,
+    place_parts,
+    scene_skeleton,
+)
 from .fonts import UiFonts
 from .formats import dds
 from .gl import GLUnavailable
@@ -163,6 +172,10 @@ class DarkstractorApp(tk.Tk):
         style.map("TCheckbutton", background=[("active", "#111317")])
         style.configure("Treeview", background="#171b20", fieldbackground="#171b20", foreground="#dfe3ea", rowheight=28, borderwidth=0)
         style.map("Treeview", background=[("selected", "#6d4cc2")], foreground=[("selected", "white")])
+        # La lista de huesos va más apretada que las demás: es un árbol muy hondo.
+        style.configure("Bones.Treeview", rowheight=22, indent=INDENT)
+        style.configure("Panel.TCheckbutton", background="#1a1e24")
+        style.map("Panel.TCheckbutton", background=[("active", "#1a1e24")])
         style.configure("Treeview.Heading", background="#242a33", foreground="#cdd2dc", font=self.fonts.heading, relief="flat")
         style.map("Treeview.Heading", background=[("active", "#303744")])
         style.configure("TNotebook", background="#111317", borderwidth=0)
@@ -704,6 +717,31 @@ class DarkstractorApp(tk.Tk):
             vertices=scene.vertex_count,
             triangles=scene.triangle_count,
         )
+        self._find_bones(entry, scene)
+
+    def _find_bones(self, entry: Entry, scene: Scene) -> None:
+        """Busca el esqueleto de lo que ya enseña el visor, en un hilo aparte.
+
+        El primero de la sesión lee los de todos los personajes y tarda un par de
+        segundos, y el modelo no los espera. No va en `model_thread`, porque
+        mientras ese vive no se abre otro: aquí cada modelo tiene su hilo, y el
+        visor descarta el esqueleto que llega cuando ya enseña otra cosa.
+        """
+        archives = list(self.archives)
+
+        def run() -> None:
+            try:
+                skeleton = scene_skeleton(scene, entry, archives)
+            except Exception as exc:
+                self.messages.put(("bones-error", (entry, scene, exc)))
+            else:
+                self.messages.put(("bones", (scene, skeleton)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show_bones(self, scene: Scene, skeleton: SceneSkeleton | None) -> None:
+        if self.model_window is not None and self.model_window.winfo_exists():
+            self.model_window.set_skeleton(scene, skeleton)
 
     def _load_preview(self, entry: Entry, *, full_detail: bool = False) -> None:
         """Lee y decodifica la textura fuera del hilo de la interfaz.
@@ -949,6 +987,12 @@ class DarkstractorApp(tk.Tk):
                     entry, scene, textures = payload
                     self.preview_button.configure(state="normal")
                     self._show_model(entry, scene, textures)
+                elif kind == "bones":
+                    self._show_bones(*payload)
+                elif kind == "bones-error":
+                    entry, scene, error = payload
+                    self._append_log(t("log.bones_failed", name=entry.name, error=error))
+                    self._show_bones(scene, None)
                 elif kind == "model-error":
                     self.preview_button.configure(state="normal")
                     self._append_log(t("log.preview_error", error=payload))
