@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
+import itertools
 import json
 import math
 import os
@@ -18,11 +20,13 @@ import time
 import tkinter as tk
 import unittest
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from tkinter import font as tkfont
 from unittest import mock
 
 from darkstractor import cli
+from darkstractor.clips import choose_among, choose_named, find_clips, make_puppet, package_clips, unique_names
 from darkstractor.errors import CancelledError, DarkstractorError, FormatError
 from darkstractor.export_dialog import ExportDialog
 from darkstractor.fonts import FONT_SETS, LATIN, UiFonts, font_set
@@ -37,13 +41,14 @@ from darkstractor.i18n import (
     t,
 )
 from darkstractor.locales import en, es, zh_hans
+from darkstractor.formats.anm import Curve, compose, parse_anm, read_outline
 from darkstractor.formats.bnk import parse_bank_media
 from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
 from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.export_glb import export_glb, export_glbs, gltf_normal_map
+from darkstractor.export_glb import export_glb, export_glbs, find_animations, gltf_normal_map
 from darkstractor.formats.object3d import (
     IDENTITY,
     Node,
@@ -51,6 +56,7 @@ from darkstractor.formats.object3d import (
     decompose,
     invert,
     multiply,
+    multiply_quaternions,
     node_matrix,
     node_quaternion,
     node_transforms,
@@ -1974,8 +1980,11 @@ def glb_accessor(glb: tuple[dict, bytes], index: int) -> list[tuple]:
     letter = {5121: "B", 5123: "H", 5125: "I", 5126: "f"}[accessor["componentType"]]
     width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[accessor["type"]]
     size = struct.calcsize(f"<{width}{letter}")
-    assert view["byteLength"] == size * accessor["count"] and view["byteOffset"] % 4 == 0
-    return [struct.unpack_from(f"<{width}{letter}", binary, view["byteOffset"] + size * item) for item in range(accessor["count"])]
+    # Las curvas de una animación comparten tramo; todo lo demás tiene el suyo.
+    start, length = accessor.get("byteOffset", 0), size * accessor["count"]
+    assert view["byteOffset"] % 4 == 0 and start % 4 == 0 and start + length <= view["byteLength"]
+    assert "byteOffset" in accessor or length == view["byteLength"]
+    return [struct.unpack_from(f"<{width}{letter}", binary, view["byteOffset"] + start + size * item) for item in range(accessor["count"])]
 
 
 def glb_worlds(document: dict) -> dict[str, tuple]:
@@ -2116,6 +2125,20 @@ class RigTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(self._parents(joints), {"Root": None, "Head": "Root"})
         self._assert_in_bind_pose(joints, bones)
 
+    def test_with_clips_the_nodes_they_need_come_out_too(self) -> None:
+        rig = Rig("body", "p", MOVING_NODES)
+        bones = self._bones(rig_binds("Head", shift=50.0))
+        joints = build_skeleton(bones, rig, animated=True)
+        # Los que tiene encima la cabeza y el del movimiento, y nada más.
+        self.assertEqual(self._parents(joints), {"Node Motion": None, "Root": None, "Spine": "Root", "Head": "Spine"})
+        self._assert_in_bind_pose(joints, bones)
+        spine = next(joint for joint in joints if joint.name == "Spine")
+        self.assertEqual((spine.translation, spine.rotation), (MOVING_NODES[3].position, node_quaternion(MOVING_NODES[3])))
+        # Si coincide la postura ya salía la rama entera, y solo se añade el del movimiento.
+        bones = self._bones(rig_binds("Head"))
+        names = [{joint.name for joint in build_skeleton(bones, rig, animated=animated)} for animated in (False, True)]
+        self.assertEqual(names[1] - names[0], {"Node Motion"})
+
     def test_without_a_skeleton_the_bones_come_out_loose(self) -> None:
         bones = self._bones(rig_binds("Head", "Spine"))
         joints = build_skeleton(bones, None)
@@ -2146,7 +2169,307 @@ class RigTests(LanguageMixin, unittest.TestCase):
         self.assertIsNone(choose_rig([Rig("a", own, RIG_NODES[:3])], bones, model="jailer", package=own))
 
 
-class GlbExportTests(LanguageMixin, unittest.TestCase):
+class AnmKeys:
+    """Las claves de una pista sintética: el nodo y sus curvas, por fotograma."""
+
+    def __init__(self, node: str, turn=None, place=None, scale=None, *, named: bool = False, fine: bool = False) -> None:
+        self.node = node
+        self.turn = turn or {0: (0.0, 0.0, 0.0, 1.0)}
+        self.place = place or {0: (0.0, 0.0, 0.0)}
+        self.scale = scale
+        self.named = named
+        self.fine = fine
+
+
+#: Lo que vale cada unidad de un cuaternión comprimido.
+TURN_UNIT = 8.632728713564575e-05
+
+
+def anm_turn(quaternion: tuple[float, ...]) -> tuple[bytes, bytes]:
+    """Un tramo de giro de una sola clave, con su corrección."""
+    x, y, z, w = quaternion
+    passive = [-x, -y, -z, w]
+    omitted = max(range(4), key=lambda axis: abs(passive[axis]))
+    sign = -1 if passive[omitted] < 0 else 1
+    head, fixes = bytearray(), bytearray()
+    for axis, value in enumerate(passive):
+        if axis == omitted:
+            continue
+        units = round(sign * value / TURN_UNIT)
+        base = min(31, (units + 128) >> 8)
+        code, step = next((code, step) for code, step in enumerate((1, 2, 4, 16)) if -128 <= round((units - 256 * base) / step) <= 127)
+        head.append(base & 63 | code << 6)
+        fixes.append(round((units - 256 * base) / step) & 255)
+    head.append(omitted << 6)
+    return bytes(head), bytes(fixes)
+
+
+def anm_curve(keys: dict[int, tuple[float, ...]], parts: list[tuple[bytes, bytes]]) -> bytes:
+    """El cuerpo de una curva: cuenta, tramos, correcciones y fotogramas."""
+    frames = list(keys)
+    steps = bytes(after - before for before, after in zip([0, *frames], frames))
+    data = struct.pack("<H", len(keys)) + b"".join(head for head, _fix in parts) + b"".join(fix for _head, fix in parts) + steps
+    return data + bytes(-len(data) % 2)
+
+
+def make_anm(name: str, tracks: list[AnmKeys], *, frames: int, flags: int = 0, fps: int = 30) -> bytes:
+    """Un `.anm` como los del juego, con un tramo por clave."""
+    body = bytearray(16) + name.encode("latin-1") + b"\0"
+    for track in tracks:
+        body.append(2 | (4 if track.scale else 0) | (1 if track.named else 0) | (16 if track.fine else 0))
+        if track.named:
+            body += track.node.encode("latin-1") + b"\0"
+        else:
+            body += bytes(-len(body) % 8) + struct.pack("<Q", bod_hash(track.node))
+        body += bytes(-len(body) % 2) + struct.pack("<h", 32767)
+        body += anm_curve(track.turn, [anm_turn(value) for value in track.turn.values()])
+        unit = 32 if track.fine else 1
+        places = []
+        # El juego guarda en un solo tramo la posición de un nodo que está quieto.
+        still = len(set(track.place.values())) == 1
+        for value in track.place.values():
+            bases = [round(2 * unit * item) for item in value]
+            fixes = [round((unit * item - base / 2) / 0.032) for item, base in zip(value, bases)]
+            head = struct.pack("<H3h", len(track.place) if still else 1, *bases)
+            places.append((b"" if still and places else head, struct.pack("<3b", *fixes)))
+        body += anm_curve(track.place, places)
+        if track.scale:
+            body += anm_curve(track.scale, [(struct.pack("<3e", *value), b"") for value in track.scale.values()])
+    body[:16] = b"ANM\x01\x00" + struct.pack("<BHII", fps, frames, len(body) - 16, flags)
+    return bytes(body)
+
+
+def turn_about(axis: int, degrees: float) -> tuple[float, ...]:
+    """El giro de un nodo sobre uno de sus ejes, como cuaternión."""
+    rotation = [0.0, 0.0, 0.0]
+    rotation[axis] = degrees
+    return node_quaternion(Node("", -1, (0.0, 0.0, 0.0), tuple(rotation)))
+
+
+class AnmTests(LanguageMixin, unittest.TestCase):
+    def _assert_same_turn(self, got, expected, places: int = 3) -> None:
+        self.assertAlmostEqual(abs(sum(a * b for a, b in zip(got, expected))), 1.0, places=places + 3)
+
+    def test_reads_the_curves_of_each_track(self) -> None:
+        turns = {0: turn_about(0, 30.0), 4: turn_about(2, -100.0), 9: turn_about(1, 170.0)}
+        places = {0: (1.0, -2.25, 300.3), 9: (0.0, 0.5, -7.1)}
+        data = make_anm("Run", [AnmKeys("Head", turns, places, {0: (1.0, 0.5, 2.0)}), AnmKeys("Hat", named=True)], frames=10, flags=1)
+        clip = parse_anm(data)
+        self.assertEqual((clip.name, clip.fps, clip.frame_count, clip.additive), ("Run", 30, 10, False))
+        self.assertEqual([track.target for track in clip.tracks], [bod_hash("Head"), "Hat"])
+        head = clip.tracks[0]
+        self.assertEqual(head.rotation.frames, [0, 4, 9])
+        for got, expected in zip(zip(*head.rotation.columns), turns.values()):
+            self._assert_same_turn(got, expected)
+        for got, expected in zip(zip(*head.position.columns), places.values()):
+            for a, b in zip(got, expected):
+                self.assertAlmostEqual(a, b, delta=0.0161)
+        self.assertEqual([column[0] for column in head.scale.columns], [1.0, 0.5, 2.0])
+        self.assertIsNone(clip.tracks[1].scale)
+        # Se pueden leer solo las pistas que hagan falta.
+        self.assertEqual([track.target for track in parse_anm(data, {"Hat"}).tracks], ["Hat"])
+
+    def test_a_fine_track_divides_its_positions(self) -> None:
+        clip = parse_anm(make_anm("Fine", [AnmKeys("Head", place={0: (1.2345, 0.0, -0.4321)}, fine=True)], frames=1))
+        x, y, z = (column[0] for column in clip.tracks[0].position.columns)
+        self.assertAlmostEqual(x, 1.2345, delta=0.0006)
+        self.assertAlmostEqual(z, -0.4321, delta=0.0006)
+
+    def test_a_segment_of_turns_moves_towards_the_next_one(self) -> None:
+        # Dos claves que salen de la base 10 y van hacia la 14, y una tercera ya en ella.
+        segments = bytes([10, 0, 0, 3 << 6 | 1, 14, 0, 0, 3 << 6 | 0])
+        fixes = bytes([0, 0, 0, 5, 0, 0, 0, 0, 0])
+        for flags, extra in ((2, 0), (2 | 32, 128)):
+            body = bytearray(16) + b"T\0" + bytes([flags]) + bytes(5) + struct.pack("<Qh", 7, 0)
+            body += struct.pack("<H", 3) + segments + fixes + bytes([0, 3, 3]) + struct.pack("<H", 0)
+            body[:16] = b"ANM\x01\x00" + struct.pack("<BHII", 30, 7, len(body) - 16, 0)
+            curve = parse_anm(bytes(body)).tracks[0].rotation
+            units = [round(value / TURN_UNIT) for value in curve.columns[0]]
+            self.assertEqual(units, [2560 + extra, 2560 + 512 + 5 + extra, 3584 + extra])
+
+    def test_a_curve_ends_where_the_clip_does(self) -> None:
+        line = Curve([0, 4, 10], [[0.0, 4.0, 10.0]])
+        self.assertIs(line.until(10), line)
+        self.assertEqual(line.until(4), Curve([0, 4], [[0.0, 4.0]]))
+        self.assertEqual(line.until(7), Curve([0, 4, 7], [[0.0, 4.0, 7.0]]))
+        self.assertEqual(Curve([3], [[5.0]]).until(1), Curve([1], [[5.0]]))
+        # Los giros, por el arco más corto aunque el signo diga lo contrario.
+        first, second = turn_about(2, 0.0), tuple(-value for value in turn_about(2, 120.0))
+        turn = Curve([0, 8], [list(pair) for pair in zip(first, second)]).until(2)
+        self._assert_same_turn([column[-1] for column in turn.columns], turn_about(2, 30.0))
+
+    def test_the_outline_tells_lengths_and_keys(self) -> None:
+        tracks = [
+            AnmKeys("Head", {0: turn_about(0, 10.0), 5: turn_about(0, 20.0)}, {0: (0.0, 1.0, 12.0), 5: (0.0, 1.0, 12.0)}),
+            AnmKeys("Root", place={0: (0.0, 0.0, 0.0), 5: (9.0, 0.0, 0.0)}, scale={0: (2.0, 2.0, 2.0)}),
+        ]
+        outline = read_outline(make_anm("Run", tracks, frames=6, flags=2))
+        self.assertEqual((outline.name, outline.frame_count, outline.flags), ("Run", 6, 2))
+        self.assertEqual(outline.targets, (bod_hash("Head"), bod_hash("Root")))
+        self.assertEqual(outline.scaled, {bod_hash("Root")})
+        # La cabeza solo gira, así que se sabe su longitud; la raíz se desplaza.
+        for got, expected in zip(outline.places, (0.0, 1.0, 12.0)):
+            self.assertAlmostEqual(got, expected, delta=0.0161)
+        self.assertTrue(all(map(math.isnan, outline.places[3:])))
+        # Una posición quieta cuenta como una clave, aunque el juego la repita.
+        self.assertEqual(list(outline.keys), [2 + 1, 1 + 2 + 1])
+
+    def test_an_additive_track_is_laid_over_the_pose(self) -> None:
+        pose = Node("Head", -1, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0))
+        turn = turn_about(0, 40.0)
+        clip = parse_anm(make_anm("Flinch", [AnmKeys("Head", {0: turn}, {0: (0.5, 0.0, 0.0)})], frames=1, flags=2))
+        self.assertTrue(clip.additive)
+        track = compose(clip.tracks[0], pose.position, node_quaternion(pose))
+        self.assertAlmostEqual(track.position.columns[0][0], 1.5, places=2)
+        self.assertEqual(track.position.columns[1][0], 2.0)
+        # Primero el giro del nodo y luego la diferencia, en los ejes del padre.
+        self._assert_same_turn([column[0] for column in track.rotation.columns], multiply_quaternions(turn, node_quaternion(pose)))
+
+    def test_rejects_what_does_not_add_up(self) -> None:
+        good = make_anm("Run", [AnmKeys("Head", {0: turn_about(0, 10.0), 5: turn_about(0, 20.0)})], frames=6)
+        repeated = bytearray(good)
+        repeated[good.index(bytes([0, 5]), 40) + 1] = 0
+        unknown = bytearray(good)
+        unknown[20] = 0x42
+        short = good[:-8]
+        cases = {
+            "signature": b"nada" * 8,
+            "version 2": good[:3] + b"\x02" + good[4:],
+            "header": good[:6] + b"\0\0" + good[8:],
+            "flags 0x42": bytes(unknown),
+            "repeats a frame": bytes(repeated),
+            "truncated": short[:8] + struct.pack("<I", len(short) - 16) + short[12:],
+        }
+        for message, data in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(FormatError, message):
+                parse_anm(data)
+        set_language("es")
+        with self.assertRaisesRegex(FormatError, "firma ANM"):
+            read_outline(b"nada" * 8)
+
+
+def hashed(nodes: list[Node]) -> list[Node]:
+    """Los mismos nodos, con el hash que lleva su nombre en los archivos sintéticos."""
+    return [replace(node, name_hash=bod_hash(node.name)) for node in nodes]
+
+
+#: `RIG_NODES` con el nodo suelto en el que los clips guardan lo que avanzan.
+MOVING_NODES = hashed(
+    [Node("Node Motion", -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
+    + [replace(node, parent=node.parent + 1 if node.parent >= 0 else -1) for node in RIG_NODES]
+)
+
+
+def still_track(node: Node, *, stretch: float = 1.0) -> AnmKeys:
+    """Una pista que deja el nodo donde está, salvo que se estire."""
+    return AnmKeys(node.name, {0: node_quaternion(node)}, {0: tuple(stretch * value for value in node.position)})
+
+
+class ClipTests(LanguageMixin, unittest.TestCase):
+    OWN = "media/characters/hero."
+
+    def _package(self, package: str, clips: dict[str, bytes], *, named: bool = True) -> Entry:
+        # Los clips de cada paquete se guardan por su ruta: hace falta otra cada vez.
+        source = SCRATCH / f"clips_{self.id().rsplit('.', 1)[-1]}_{next(self.numbers)}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp([(8, name.encode(), data) for name, data in clips.items()], named=named))
+        return Entry(package, 0, source.stat().st_size, source, "upak-segment")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.numbers = itertools.count()
+        self.puppet = make_puppet(Rig("hero", self.OWN, MOVING_NODES), {"Head"}, self.OWN)
+
+    def _clip(self, *nodes: str, stretch: float = 1.0, others: int = 0, flags: int = 0, moving: tuple[str, ...] = ()) -> bytes:
+        by_name = {node.name: node for node in MOVING_NODES}
+        tracks = [still_track(by_name[name], stretch=stretch) for name in nodes]
+        tracks += [AnmKeys(name, place={0: (0.0, 0.0, 0.0), 1: (90.0, 0.0, 0.0)}) for name in moving]
+        tracks += [AnmKeys(f"Foe {number}", place={0: (0.0, 0.0, 40.0)}) for number in range(others)]
+        return make_anm("Clip", tracks, frames=1, flags=flags)
+
+    def test_the_puppet_knows_what_moves_it_and_what_comes_out(self) -> None:
+        self.assertEqual(self.puppet.moving, {"Root", "Spine", "Head"})
+        self.assertEqual({target for target in self.puppet.exported if isinstance(target, str)}, {"Node Motion", "Root", "Spine", "Head"})
+        self.assertIn(bod_hash("Head"), self.puppet.exported)
+
+    def test_a_clip_fits_the_skeleton_whose_lengths_it_repeats(self) -> None:
+        body = ("Root", "Spine", "Head", "Hat")
+        far, shared = "media/world/tomb.", "media/characters/hero_common."
+        cases = [
+            ("the same lengths, anywhere", far, self._clip(*body), True),
+            ("a scene with somebody else", far, self._clip(*body, others=20), True),
+            ("another skeleton with the same names", self.OWN, self._clip(*body, stretch=1.5), False),
+            ("bones a little out of place", self.OWN, self._clip(*body, stretch=1.08), True),
+            ("the same in the shared package", shared, self._clip(*body, stretch=1.08), True),
+            ("the same in a package of others", far, self._clip(*body, stretch=1.08), False),
+            ("nothing of the model moves", self.OWN, self._clip("Camera", "Hat"), False),
+            ("too little to tell, but at home", self.OWN, self._clip("Node Motion", "Head"), True),
+            ("too little to tell, elsewhere", far, self._clip("Node Motion", "Head"), False),
+            ("with most of its nodes moving", self.OWN, self._clip("Head", "Hat", moving=("Root", "Spine", "Camera")), True),
+            ("mostly about somebody else", self.OWN, self._clip("Head", others=2), False),
+            ("additive, at home", shared, self._clip(*body, stretch=0.0, flags=2), True),
+            ("additive, elsewhere", far, self._clip(*body, stretch=0.0, flags=2), False),
+        ]
+        for label, package, data, expected in cases:
+            with self.subTest(label):
+                clips = package_clips(self._package(package, {"clip": data}))
+                self.assertEqual(len(choose_among(clips)(self.puppet)), int(expected))
+
+    def test_what_a_clip_cannot_tell_its_package_does(self) -> None:
+        body = ("Root", "Spine", "Head", "Hat")
+        package = self._package("media/characters/maker_common.", {
+            "flinch": self._clip(*body, stretch=0.0, flags=2), "nod": self._clip("Head"), "run": self._clip(*body),
+        })
+        self.assertEqual(len(choose_among(package_clips(package))(self.puppet)), 3)
+
+    def test_the_packages_of_the_model_go_first(self) -> None:
+        data = {"clip": self._clip("Root", "Spine", "Head", "Hat")}
+        names = ["media/world/tomb.", "media/characters/hero_common.", self.OWN]
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(name, data) for name in names])]
+        found = [clips[0].folder for clips in find_clips(self.puppet, archives)]
+        self.assertEqual(found, ["hero_common", "hero", "tomb"])
+
+    def test_clips_are_asked_for_by_name(self) -> None:
+        def clip(name: str) -> bytes:
+            return make_anm(name, [still_track(MOVING_NODES[4])], frames=31)
+
+        package = self._package(self.OWN, {name: clip(name) for name in ("Idle", "Run_F", "Run_L", "Trot")})
+        archives = [Archive("media.upak", SCRATCH, "upak", [package])]
+        for patterns, expected in (
+            (["run_f"], ["Run_F"]), (["RUN*"], ["Run_F", "Run_L"]), (["*"], ["Idle", "Run_F", "Run_L", "Trot"]),
+            (["idle", "?rot"], ["Idle", "Trot"]), (["run"], []),
+        ):
+            with self.subTest(patterns):
+                chosen = choose_named(patterns, archives)(self.puppet)
+                self.assertEqual([item.name for item in chosen], expected)
+        self.assertEqual([clip.seconds for clip in package_clips(package)], [1.0] * 4)
+
+    def test_a_package_without_names_uses_those_of_its_clips(self) -> None:
+        data = make_anm("Door_Open", [still_track(MOVING_NODES[4])], frames=1)
+        package = self._package(self.OWN, {"x": data, "y": b"ANM\x01 roto"}, named=False)
+        # El ilegible se salta, y no estropea a los demás.
+        self.assertEqual([clip.name for clip in package_clips(package)], ["Door_Open"])
+        self.assertIs(package_clips(package), package_clips(package))
+
+    def test_repeated_names_take_the_one_of_their_package(self) -> None:
+        def clips(package: str) -> list:
+            return package_clips(self._package(package, {"Idle": make_anm("Idle", [still_track(MOVING_NODES[4])], frames=1)}))
+
+        found = [*clips("media/a/one."), *clips("media/a/two."), *clips("media/b/two.")]
+        self.assertEqual(unique_names(found), ["Idle (one)", "Idle (two)", "Idle (two) 2"])
+        self.assertEqual(unique_names(found[:1]), ["Idle"])
+
+    def test_the_search_can_be_cancelled(self) -> None:
+        cancel = threading.Event()
+        cancel.set()
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(self.OWN, {"clip": self._clip("Head")})])]
+        with self.assertRaises(CancelledError):
+            list(find_clips(self.puppet, archives, cancel=cancel))
+
+
+class GlbFilesMixin:
+    """Paquetes y carpetas de salida que se borran al acabar cada test."""
+
     def _segment(self, name: str, members: list[tuple[int, bytes, bytes]], variant: int = 0) -> Entry:
         source = SCRATCH / f"{name.replace('/', '_')}.upak"
         self.addCleanup(source.unlink, missing_ok=True)
@@ -2159,17 +2482,19 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
         self.addCleanup(shutil.rmtree, output, ignore_errors=True)
         return output
 
-    def _export(self, name: str, members: list[tuple[int, bytes, bytes]], *, variant: int = 0, index: int = 0, others: tuple[Entry, ...] = ()):
-        segment = self._segment(name, members, variant)
-        archives = [Archive("media.upak", segment.source, "upak", [segment, *others])]
-        result = export_glb(list_obp_members(segment)[index], archives, self._output(f"salida_{name.replace('/', '_')}"))
-        return result, read_glb(result.path.read_bytes())
-
     def _assert_points(self, got: list, expected: list, places: int = 4) -> None:
         self.assertEqual(len(got), len(expected))
         for point, wanted in zip(got, expected):
             for a, b in zip(point, wanted):
                 self.assertAlmostEqual(a, b, places=places)
+
+
+class GlbExportTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
+    def _export(self, name: str, members: list[tuple[int, bytes, bytes]], *, variant: int = 0, index: int = 0, others: tuple[Entry, ...] = ()):
+        segment = self._segment(name, members, variant)
+        archives = [Archive("media.upak", segment.source, "upak", [segment, *others])]
+        result = export_glb(list_obp_members(segment)[index], archives, self._output(f"salida_{name.replace('/', '_')}"))
+        return result, read_glb(result.path.read_bytes())
 
     def test_a_static_model_changes_axes_winding_and_v(self) -> None:
         result, glb = self._export(
@@ -2538,6 +2863,242 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["wall.glb", "wall_1.glb"])
 
 
+def pose_glb(glb: tuple[dict, bytes], clip: str, seconds: float) -> tuple[dict, bytes]:
+    """El mismo GLB con sus nodos como los deja un clip en ese instante, según glTF."""
+    document, binary = glb
+    posed = copy.deepcopy(document)
+    animation = next(item for item in document["animations"] if item["name"] == clip)
+    for channel in animation["channels"]:
+        sampler = animation["samplers"][channel["sampler"]]
+        times = [item[0] for item in glb_accessor(glb, sampler["input"])]
+        values = glb_accessor(glb, sampler["output"])
+        assert len(times) == len(values) and times == sorted(set(times))
+        after = next((position for position, time_ in enumerate(times) if time_ > seconds), None)
+        if after is None:
+            value = values[-1]
+        elif after == 0:
+            value = values[0]
+        else:
+            first, second = values[after - 1], values[after]
+            near = (seconds - times[after - 1]) / (times[after] - times[after - 1])
+            if channel["target"]["path"] == "rotation":
+                cosine = sum(a * b for a, b in zip(first, second))
+                angle = math.acos(min(1.0, abs(cosine)))
+                if angle > 1e-6:
+                    left, right = math.sin((1 - near) * angle) / math.sin(angle), math.sin(near * angle) / math.sin(angle)
+                    value = [a * left + b * math.copysign(right, cosine) for a, b in zip(first, second)]
+                else:
+                    value = first
+            else:
+                value = [a * (1 - near) + b * near for a, b in zip(first, second)]
+        posed["nodes"][channel["target"]["node"]][channel["target"]["path"]] = list(value)
+    return posed, binary
+
+
+class GlbAnimationTests(GlbFilesMixin, LanguageMixin, unittest.TestCase):
+    INFLUENCES = [((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0))] * 4
+
+    def _animate(self, clips: dict[str, bytes], *, binds: dict | None = None, scale: float = 1.0, members=None, index: int = 0):
+        name = f"glb_{self.id().rsplit('.', 1)[-1]}_{next(self.numbers)}"
+        binds = binds or rig_binds("Head", "Spine")
+        members = members or [
+            (2, b"body", skinned_model(binds, influences=self.INFLUENCES)),
+            (1, b"body", make_bod(rig_object(MOVING_NODES, "body"))),
+        ]
+        segment = self._segment(name, [*members, *((8, clip.encode(), data) for clip, data in clips.items())])
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        result = export_glb(
+            list_obp_members(segment)[index], archives, self._output(f"salida_{name}"),
+            scale=scale, clips=choose_named(["*"], archives),
+        )
+        return result, read_glb(result.path.read_bytes())
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.numbers = itertools.count()
+
+    def _posed(self, **changes: tuple) -> dict[str, tuple]:
+        """Las matrices del esqueleto con esos nodos en otra posición y otro giro."""
+        nodes = []
+        for node in MOVING_NODES:
+            position, rotation = changes.get(node.name, (None, None))
+            nodes.append(replace(node, position=position or node.position, rotation=rotation or node.rotation))
+        return node_transforms(nodes)
+
+    def _assert_pose(self, glb, worlds: dict[str, tuple], binds: dict, places: int = 1) -> None:
+        """Cada vértice, a medias entre la cabeza y la espalda, donde lo pone el juego."""
+        expected = []
+        for point in SQUARE:
+            moved = []
+            for bone in ("Head", "Spine"):
+                values = binds[bone]
+                inverse = tuple(tuple(values[4 * column + row] for column in range(4)) for row in range(4))
+                moved.append(transform_point(multiply(worlds[bone], inverse), point))
+            expected.append(to_gltf(tuple((a + b) / 2 for a, b in zip(*moved))))
+        self._assert_points(glb_points(glb, "body_00"), expected, places)
+
+    def test_a_clip_poses_every_vertex_as_the_game_does(self) -> None:
+        clip = make_anm("Bow", [
+            still_track(MOVING_NODES[2]),
+            AnmKeys("Spine", {0: turn_about(2, 0.0), 30: turn_about(2, 120.0)}, {0: MOVING_NODES[3].position}),
+            AnmKeys("Head", {0: turn_about(0, 0.0)}, {0: (0.0, 1.0, 12.0), 15: (0.0, 1.0, 22.0), 30: (0.0, 1.0, 22.0)}),
+        ], frames=31)
+        poses = {
+            "same_pose": rig_binds("Head", "Spine"),
+            "one_moved": {**rig_binds("Head", shift=4.0), **rig_binds("Spine")},
+            "all_moved": rig_binds("Head", "Spine", shift=40.0),
+        }
+        for label, binds in poses.items():
+            result, glb = self._animate({"bow": clip}, binds=binds)
+            with self.subTest(label):
+                self.assertEqual((result.clips, result.loose_tracks), (1, 0))
+                # En reposo sigue donde estaba, y lleva los nodos de los que cuelga.
+                self._assert_points(glb_points(glb, "body_00"), [to_gltf(point) for point in SQUARE])
+                self.assertIn("Root", glb_worlds(glb[0]))
+                self.assertEqual("Hat" in glb_worlds(glb[0]), label != "all_moved")
+            for seconds, turn, height in ((0.0, 0.0, 12.0), (0.25, 30.0, 17.0), (0.75, 90.0, 22.0), (1.0, 120.0, 22.0)):
+                with self.subTest(label, seconds=seconds):
+                    worlds = self._posed(Spine=(None, (0.0, 0.0, turn)), Head=((0.0, 1.0, height), (0.0, 0.0, 0.0)))
+                    self._assert_pose(pose_glb(glb, "Bow", seconds), worlds, binds)
+
+    def test_what_a_clip_leaves_out_takes_the_pose_of_the_object(self) -> None:
+        binds = {**rig_binds("Head", shift=40.0), **rig_binds("Spine", shift=15.0)}
+        clips = {
+            "nod": make_anm("Nod", [AnmKeys("Head", {0: turn_about(0, 50.0)}, {0: (0.0, 1.0, 12.0)}, {0: (2.0, 2.0, 2.0)})], frames=1),
+            "turn": make_anm("Turn", [AnmKeys("Spine", {0: turn_about(1, 50.0)}, {0: (0.0, 0.0, 10.0)})], frames=1),
+        }
+        turned = self._posed(Spine=(None, (0.0, 50.0, 0.0)))
+        # La cabeza está modelada en otro sitio, así que también en un clip que no la nombra.
+        _result, glb = self._animate({"turn": clips["turn"]}, binds=binds)
+        self._assert_pose(pose_glb(glb, "Turn", 0.0), turned, binds)
+        _result, glb = self._animate(clips, binds=binds)
+        self._assert_pose(pose_glb(glb, "Turn", 0.0), turned, binds)
+        # Los dos clips llevan los mismos canales: al cambiar de uno a otro no queda nada del anterior.
+        channels = [
+            sorted((channel["target"]["node"], channel["target"]["path"]) for channel in animation["channels"])
+            for animation in glb[0]["animations"]
+        ]
+        self.assertEqual(channels[0], channels[1])
+        self.assertEqual(sum(path == "scale" for _node, path in channels[0]), 1)
+
+    def test_the_motion_of_the_character_is_kept_apart(self) -> None:
+        clip = make_anm("Run", [
+            still_track(MOVING_NODES[4]), AnmKeys("Node Motion", place={0: (0.0, 0.0, 0.0), 30: (10.0, 300.0, 5.0)}),
+        ], frames=31)
+        _result, glb = self._animate({"run": clip}, scale=0.5)
+        names = [glb[0]["nodes"][joint]["name"] for joint in glb[0]["skins"][0]["joints"]]
+        self.assertIn("Node Motion", names)
+        half = glb_worlds(pose_glb(glb, "Run", 0.5)[0])
+        self._assert_points([transform_point(half["Node Motion"], (0.0, 0.0, 0.0))], [to_gltf((2.5, 75.0, 1.25))], 2)
+        # El cuerpo se queda en el sitio, y sin clips ese nodo no sale.
+        self._assert_points([transform_point(half["Root"], (0.0, 0.0, 0.0))], [to_gltf((0.0, 0.0, 15.0))])
+        self.assertNotIn("Node Motion", glb_worlds(self._animate({})[1][0]))
+
+    def test_a_clip_lasts_what_it_says(self) -> None:
+        clips = {
+            "late": make_anm("Late", [AnmKeys("Head", {0: turn_about(2, 0.0), 40: turn_about(2, 80.0)}, {0: (0.0, 1.0, 12.0), 40: (0.0, 1.0, 12.0)})], frames=31),
+            "still": make_anm("Still", [still_track(MOVING_NODES[4])], frames=16),
+        }
+        _result, glb = self._animate(clips)
+        document = glb[0]
+        for animation, seconds in zip(document["animations"], (1.0, 0.5)):
+            inputs = [document["accessors"][sampler["input"]] for sampler in animation["samplers"]]
+            self.assertAlmostEqual(max(item["max"][0] for item in inputs), seconds)
+            for item, sampler in zip(inputs, animation["samplers"]):
+                times = [value[0] for value in glb_accessor(glb, sampler["input"])]
+                self.assertEqual((item["min"], item["max"]), ([times[0]], [times[-1]]))
+                self.assertNotIn("interpolation", sampler)
+        # A los 30 fotogramas de 40, la cabeza ha dado tres cuartas partes del giro.
+        head = next(node for node in pose_glb(glb, "Late", 1.0)[0]["nodes"] if node["name"] == "Head")
+        self.assertAlmostEqual(2 * math.degrees(math.acos(abs(head["rotation"][3]))), 60.0, places=1)
+
+    def test_turns_never_change_sign_between_keys(self) -> None:
+        turns = {frame: turn_about(frame % 2, 40.0 * frame) for frame in range(0, 12)}
+        _result, glb = self._animate({"spin": make_anm("Spin", [AnmKeys("Head", turns, {0: (0.0, 1.0, 12.0)})], frames=12)})
+        animation, = glb[0]["animations"]
+        longest = max(animation["samplers"], key=lambda sampler: glb[0]["accessors"][sampler["output"]]["count"])
+        values = glb_accessor(glb, longest["output"])
+        self.assertEqual(len(values), 12)
+        for first, second in zip(values, values[1:]):
+            self.assertGreaterEqual(sum(a * b for a, b in zip(first, second)), 0.0)
+
+    def test_an_additive_clip_is_laid_over_the_pose_of_the_object(self) -> None:
+        clip = make_anm("Flinch", [AnmKeys("Head", {0: turn_about(0, 25.0)}, {0: (0.0, 0.0, 4.0)})], frames=1, flags=2)
+        _result, glb = self._animate({"flinch": clip})
+        worlds = self._posed()
+        head, spine = MOVING_NODES[4], worlds["Spine"]
+        move = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 16.0), IDENTITY[3])
+        turn = node_matrix(Node("", -1, (0.0, 0.0, 0.0), (25.0, 0.0, 0.0)))
+        own = node_matrix(Node("", -1, (0.0, 0.0, 0.0), head.rotation))
+        worlds["Head"] = multiply(spine, multiply(move, multiply(turn, own)))
+        self._assert_pose(pose_glb(glb, "Flinch", 0.0), worlds, rig_binds("Head", "Spine"))
+
+    def test_the_last_track_of_a_repeated_node_counts(self) -> None:
+        clip = make_anm("Twice", [still_track(MOVING_NODES[4]), AnmKeys("Head", place={0: (0.0, 1.0, 50.0)}), AnmKeys("Nobody")], frames=1)
+        result, glb = self._animate({"twice": clip})
+        head = next(node for node in pose_glb(glb, "Twice", 0.0)[0]["nodes"] if node["name"] == "Head")
+        self._assert_points([head["translation"]], [to_gltf((0.0, 1.0, 50.0))], 2)
+        targets = [(channel["target"]["node"], channel["target"]["path"]) for channel in glb[0]["animations"][0]["channels"]]
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertEqual(result.loose_tracks, 1)
+
+    def test_a_static_object_moves_with_its_nodes(self) -> None:
+        door = BodObject(
+            "Object3D",
+            Skeleton=rig_object(MOVING_NODES).properties["Skeleton"],
+            Visuals=[BodObject("StaticMeshVisual", MeshName="door", MeshID=0, RefNode="Head")],
+        )
+        members = [
+            (1, b"door", make_bod(door)),
+            (2, b"door", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])),
+        ]
+        clip = make_anm("Open", [
+            AnmKeys("Head", {0: turn_about(2, 0.0), 30: turn_about(2, 90.0)}, {0: (0.0, 1.0, 12.0)}),
+            AnmKeys("Node Motion", place={0: (0.0, 0.0, 0.0), 30: (0.0, 0.0, 80.0)}),
+        ], frames=31)
+        result, glb = self._animate({"open": clip}, members=members)
+        motion = glb_worlds(pose_glb(glb, "Open", 0.5)[0])["Node Motion"]
+        self._assert_points([transform_point(motion, (0.0, 0.0, 0.0))], [to_gltf((0.0, 0.0, 40.0))])
+        self.assertEqual((result.clips, result.joints), (1, 0))
+        world = self._posed(Head=(None, (0.0, 0.0, 45.0)))["Head"]
+        self._assert_points(glb_points(pose_glb(glb, "Open", 0.5), "Head"), [to_gltf(transform_point(world, point)) for point in SQUARE], 1)
+
+    def test_only_the_models_a_clip_fits_carry_it(self) -> None:
+        wall = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)])
+        clip = make_anm("Nod", [still_track(MOVING_NODES[4])], frames=1)
+        segment = self._segment("glb_tanda_animada", [
+            (2, b"body", skinned_model(rig_binds("Head"))), (2, b"wall", wall),
+            (1, b"rig", make_bod(rig_object(MOVING_NODES))), (8, b"nod", clip),
+        ])
+        archives = [Archive("media.upak", segment.source, "upak", [segment])]
+        models = list_obp_members(segment)[:2]
+        found = [(clip.name, size) for part in find_animations(models, archives) for clip, size in part]
+        self.assertEqual([name for name, _size in found], ["Nod"])
+        self.assertGreater(found[0][1], 0)
+        chosen = [clip for part in find_animations(models, archives) for clip, _size in part]
+        log: list[str] = []
+        output = self._output("salida_glb_tanda_animada")
+        batch = export_glbs(models, archives, output, clips=choose_among(chosen), log=log.append)
+        counts = [len(read_glb(path.read_bytes())[0].get("animations", [])) for path in batch.written]
+        self.assertEqual(counts, [1, 0])
+        self.assertIn("body.2 carries 1 animations", log)
+        self.assertTrue(any(line.startswith("wall.2 carries no animations") for line in log))
+
+
+def animated_sample(name: str) -> Archive:
+    """Un contenedor con un modelo con huesos, su esqueleto y dos animaciones."""
+    source = SCRATCH / f"{name}.upak"
+    clips = [
+        (8, clip.encode(), make_anm(clip, [still_track(MOVING_NODES[4])], frames=31, flags=flags))
+        for clip, flags in (("Nod", 0), ("Wink", 2))
+    ]
+    source.write_bytes(
+        make_obp([(2, b"body", skinned_model(rig_binds("Head"))), (1, b"rig", make_bod(rig_object(MOVING_NODES))), *clips])
+    )
+    segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+    return Archive("media.upak", source, "upak", [segment], note="note.manifest")
+
+
 def glb_sample(name: str) -> Archive:
     """Un contenedor con un modelo, un objeto sin mallas a mano y una textura."""
     source = SCRATCH / f"{name}.upak"
@@ -2563,12 +3124,13 @@ class GlbCommandTests(LanguageMixin, unittest.TestCase):
         shutil.rmtree(self.output, ignore_errors=True)
         self.addCleanup(shutil.rmtree, self.output, ignore_errors=True)
 
-    def _run(self, *argv: str) -> tuple[int, str, str]:
+    def _run(self, *argv: str, command: str = "glb") -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
+        output = ["--output", str(self.output)] if command == "glb" else []
         with mock.patch.object(cli, "scan_game", return_value=[self.archive]):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 try:
-                    code = cli.main(["--lang", "en", "glb", "--output", str(self.output), *argv])
+                    code = cli.main(["--lang", "en", command, *output, *argv])
                 except SystemExit as stop:
                     code = stop.code
         return code, out.getvalue(), err.getvalue()
@@ -2583,6 +3145,25 @@ class GlbCommandTests(LanguageMixin, unittest.TestCase):
         self.assertIn("Done: 1 files", out)
         glb = read_glb(written[-1].read_bytes())
         self.assertEqual(glb_points(glb, "wall_00")[0], (0.5, 2.5, -0.5))
+
+    def test_lists_the_animations_and_exports_those_asked_for(self) -> None:
+        self.archive = animated_sample("glb_orden_animada")
+        self.addCleanup(self.archive.path.unlink, missing_ok=True)
+        code, out, _err = self._run("--filter", "glb_orden", command="clips")
+        self.assertEqual(code, 0)
+        header, *rows = out.splitlines()
+        self.assertEqual(header, "[media/glb_orden_animada/body.2]")
+        self.assertEqual([row.split()[0] for row in rows], ["Nod", "Wink"])
+        self.assertIn("1.00 s  glb_orden_animada", rows[0])
+        self.assertTrue(rows[1].endswith("(additive)"))
+        for argv, expected in ((("--clips", "nod"), ["Nod"]), (("--clips", "n*", "--clips", "w*"), ["Nod", "Wink"]), ((), [])):
+            with self.subTest(argv):
+                code, out, _err = self._run("--filter", "glb_orden", "--inner-filter", "body", "--overwrite", *argv)
+                self.assertEqual(code, 0)
+                written, = self.output.rglob("*.glb")
+                document, _binary = read_glb(written.read_bytes())
+                self.assertEqual([item["name"] for item in document.get("animations", [])], expected)
+                self.assertEqual("animations" in out, bool(expected))
 
     def test_duplicates_are_renamed_or_overwritten(self) -> None:
         for argv, expected in (((), 1), ((), 2), (("--overwrite",), 2)):
@@ -2601,6 +3182,9 @@ class GlbCommandTests(LanguageMixin, unittest.TestCase):
                 code, _out, err = self._run(*argv)
                 self.assertEqual(code, 2)
                 self.assertIn(message, err)
+        code, _out, err = self._run("--filter", "glb_orden", command="clips")
+        self.assertEqual(code, 2)
+        self.assertIn("no animation fits", err)
 
 
 class ExportWindowTests(LanguageMixin, unittest.TestCase):
@@ -2633,7 +3217,13 @@ class ExportWindowTests(LanguageMixin, unittest.TestCase):
             self.skipTest(f"Tk no disponible: {error}")
         self.addCleanup(self._close)
         self.app.output_var.set(str(self.output))
-        self.app._load_archives([self.archive])
+        self._open(self.archive)
+
+    def _open(self, archive: Archive) -> None:
+        """Abre el único paquete de un contenedor."""
+        self.app._load_archives([archive])
+        # La selección del contenedor llega como evento: después, cerraría el paquete.
+        self.app.update()
         self.app.entry_tree.selection_set("0")
         self.app.explore_selected()
 
@@ -2683,6 +3273,98 @@ class ExportWindowTests(LanguageMixin, unittest.TestCase):
             self.app._on_close()
         saved = load_settings(self.appdata / "Darkstractor" / "config.json")
         self.assertEqual((saved["glb_scale"], saved["glb_texture_side"]), (0.5, 512))
+
+    def _animated_dialog(self, name: str) -> ExportDialog:
+        """El diálogo de un modelo con animaciones, cuando ya las ha encontrado."""
+        archive = animated_sample(name)
+        self.addCleanup(archive.path.unlink, missing_ok=True)
+        self._open(archive)
+        self._choose("body.2")
+        dialog = self._dialog()
+        limit = time.monotonic() + 10
+        while dialog._searching and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(dialog.found_var.get(), "2 that fit")
+        return dialog
+
+    def _rows(self, dialog: ExportDialog) -> list[str]:
+        tree = dialog.tree
+        return [tree.item(row, "text") for parent in tree.get_children() for row in (parent, *tree.get_children(parent))]
+
+    def test_the_animations_are_ticked_in_a_list_that_can_be_filtered(self) -> None:
+        dialog = self._animated_dialog("glb_ventana_lista")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (2)", "☐ Nod", "☐ Wink  (additive)"])
+        self.assertIn("None chosen", dialog.chosen_var.get())
+        dialog.filter_var.set("wi")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (1)", "☐ Wink  (additive)"])
+        # «Todas» son las que se ven, y lo marcado sigue así al quitar el filtro.
+        dialog.all_button.invoke()
+        dialog.filter_var.set("")
+        self.assertEqual(self._rows(dialog), ["☐ glb_ventana_lista  (2)", "☐ Nod", "☑ Wink  (additive)"])
+        self.assertIn("1 chosen, about", dialog.chosen_var.get())
+        package, = dialog.tree.get_children()
+        dialog._toggle(package)
+        self.assertEqual([text[0] for text in self._rows(dialog)], ["☑"] * 3)
+        dialog._toggle(package)
+        self.assertEqual(dialog.chosen, set())
+
+    def test_the_ticked_animations_go_into_the_file(self) -> None:
+        dialog = self._animated_dialog("glb_ventana_clips")
+        first = dialog.tree.get_children(dialog.tree.get_children()[0])[0]
+        dialog.tree.focus(first)
+        dialog._on_space(None)
+        dialog.accept()
+        self._wait()
+        written, = self.output.rglob("*.glb")
+        document, _binary = read_glb(written.read_bytes())
+        self.assertEqual([item["name"] for item in document["animations"]], ["Nod"])
+        self.assertIn("body.2 carries 1 animations", self.app.log_window.get("1.0", "end"))
+
+    def test_a_search_that_fails_says_why_and_lets_export(self) -> None:
+        with mock.patch("darkstractor.gui.find_animations", side_effect=OSError("disk gone")):
+            self._choose("wall.2")
+            dialog = self._dialog()
+            limit = time.monotonic() + 10
+            while dialog._searching and time.monotonic() < limit:
+                self.app.update()
+                time.sleep(0.01)
+        self.assertIn("disk gone", dialog.error_var.get())
+        self.assertEqual(dialog.found_var.get(), "None that fits")
+        dialog.accept()
+        self._wait()
+        self.assertEqual(len(list(self.output.rglob("*.glb"))), 1)
+
+    def test_closing_the_window_stops_the_search(self) -> None:
+        seen: list[threading.Event] = []
+
+        def endless(_entries, _archives, *, cancel):
+            seen.append(cancel)
+            while not cancel.wait(0.01):
+                yield []
+
+        with mock.patch("darkstractor.gui.find_animations", side_effect=endless):
+            self._choose("wall.2")
+            dialog = self._dialog()
+            self.assertIn("Looking for", dialog.found_var.get())
+            dialog.destroy()
+        self.assertTrue(seen[0].is_set())
+
+    def test_opening_a_package_keeps_saying_what_it_holds(self) -> None:
+        status = self.app.status_var.get()
+        self.assertIn("internal resources", status)
+        limit = time.monotonic() + 0.4
+        while time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(self.app.status_var.get(), status)
+        # El filtro sigue refrescando la lista al dejar de escribir.
+        self.app.filter_var.set("wall")
+        limit = time.monotonic() + 5
+        while len(self.app.visible_entries) != 1 and time.monotonic() < limit:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual(len(self.app.visible_entries), 1)
 
     def test_a_failure_among_several_is_counted(self) -> None:
         self._choose("wall.2", "lonely.o3d")

@@ -25,6 +25,7 @@ Glosario, para que un mismo término no cambie de un texto a otro:
     desplazamiento 偏移 · firma 签名 · marcador 标记 · truncado 已截断
     hueso 骨骼 · paleta de huesos 骨骼表 · pose de bind 绑定姿势
     exportar 导出 · esqueleto 骨架 · nodo 节点 · escala 缩放比例
+    animación 动画 · pista 轨道 · curva 曲线 · fotograma 帧 · aditiva 叠加
 """
 
 from __future__ import annotations
@@ -157,6 +158,17 @@ MESSAGES: dict[str, str] = {
     "export.bad_scale": "缩放比例必须是大于 0 的数字。",
     "export.side": "纹理最大边长",
     "export.side_hint": "一张 2048 px 的纹理约需三秒，4096 px 的则超过十秒。",
+    "export.clips": "动画",
+    "export.clips_time": "时长",
+    "export.clips_all": "全选",
+    "export.clips_none": "全不选",
+    "export.clips_additive": "叠加",
+    "export.clips_searching": "正在查找适用的动画…  {count:,}",
+    "export.clips_found": "{count:,} 个适用",
+    "export.clips_empty": "没有适用的动画",
+    "export.clips_failed": "无法查找动画：{error}",
+    "export.clips_chosen": "已选 {count:,} 个，约增加 {size}",
+    "export.clips_nothing": "未选择动画：导出时不含动画",
     "export.start": "导出",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "模型",
@@ -190,6 +202,9 @@ MESSAGES: dict[str, str] = {
     "log.glb_loose_bones": "未找到 {name} 的骨架：其 {count} 根骨骼导出后没有层级",
     "log.glb_missing": "{name} 使用了其他包中的 {count} 个部件，这些部件不会导出",
     "log.glb_covered": "{name} 不再重复导出：同名的 .o3d 已完整包含它",
+    "log.glb_clips": "{name} 包含 {count:,} 个动画",
+    "log.glb_no_clips": "{name} 不含动画：所请求的动画都不适用于它",
+    "log.glb_loose_tracks": "{name} 的动画中有 {count:,} 条轨道控制其骨架中没有的节点，已忽略",
     "log.glb_failed": "{name} 未导出：{error}",
     "log.glb_ignored": "所选条目中有 {count} 个既不是模型也不是对象，不会导出",
     "log.extracted": "已提取：{name}",
@@ -290,6 +305,14 @@ MESSAGES: dict[str, str] = {
     "error.bod_object_flag": "0x{offset:x} 处有未知的 BOD 对象标记 0x{flag:02x}",
     "error.bod_container_flag": "0x{offset:x} 处有未知的 BOD 容器标记 0x{flag:02x}",
     "error.bod_type": "0x{offset:x} 处有未知的 BOD 值类型 0x{kind:02x}",
+    # Errores de animaciones .anm.
+    "error.anm_signature": "文件不是以 ANM 签名开头",
+    "error.anm_version": "不支持版本为 {version}、字节序为 {order} 的动画",
+    "error.anm_header": "动画头部不一致",
+    "error.anm_flags": "0x{offset:x} 处的轨道标记 0x{flags:02x} 未知",
+    "error.anm_curve": "0x{offset:x} 处的动画曲线不一致",
+    "error.anm_times": "0x{offset:x} 处的动画曲线有重复的帧",
+    "error.anm_truncated": "动画在 0x{offset:x} 处已截断",
     # Errores de modelos .2.
     "error.model_header": "模型头部不一致",
     "error.model_header_end": "模型头部的结束位置与其几何数据的起始位置不符",
@@ -320,9 +343,13 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "只提取包含此文本的内部成员",
     "cli.raw_help": "不解压 OBP 段",
     "cli.skip_space_help": "不检查可用空间直接提取（空间预估偏保守）",
-    "cli.glb_help": "将模型和对象导出为 GLB，包含骨架和纹理",
+    "cli.glb_help": "将模型和对象导出为 GLB，包含骨架、纹理和动画",
     "cli.glb_filter_help": "包路径中包含的文本",
     "cli.glb_inner_help": "只导出名称中包含此文本的 .2 和 .o3d",
+    "cli.glb_clips_help": "添加适用于模型且名称与此相符的动画；可使用 * 和 ?，可重复指定（名称由 clips 列出）",
+    "cli.clips_help": "显示适用于每个模型或对象的动画",
+    "cli.clips_inner_help": "只查看名称中包含此文本的 .2 和 .o3d",
+    "cli.no_clips": "没有适用于这些模型的动画",
     "cli.scale_help": "游戏单位乘以的数字（默认为 1）",
     "cli.side_help": "纹理的最大边长，单位为像素（默认为 {side}）",
     "cli.bad_scale": "缩放比例必须是大于 0 的数字",

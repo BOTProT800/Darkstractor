@@ -131,11 +131,12 @@ allows it.
 - **Added:** 2026-12-29
 - **Where it is used:** nowhere in the tree; it checked the output of
   [darkstractor/export_glb.py](darkstractor/export_glb.py).
-- **Use:** run by hand to import exported GLB files, compare every vertex, at rest and in a pose,
-  with where the game's own data puts it, and render their textures under a light.
+- **Use:** run by hand to import exported GLB files, compare every vertex, at rest and at several
+  moments of their animations, with where the game's own data puts it, and render their textures
+  under a light.
 - **Modified?:** No.
-- **What it gave us:** the proof that the axes, the winding, the skeletons and the relief of the
-  normal maps of the GLB export are right in a program other people use.
+- **What it gave us:** the proof that the axes, the winding, the skeletons, the animations and the
+  relief of the normal maps of the GLB export are right in a program other people use.
 
 ### PyInstaller
 
@@ -416,8 +417,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Verified in:** nothing verifiable in the repo — only the specification was read.
 - **Redistribution:** **No — only consulted.**
 - **Added:** 2026-12-29
-- **Where it is used:** [darkstractor/formats/glb.py](darkstractor/formats/glb.py) and
-  [darkstractor/export_glb.py](darkstractor/export_glb.py)
+- **Where it is used:** [darkstractor/formats/glb.py](darkstractor/formats/glb.py),
+  [darkstractor/export_glb.py](darkstractor/export_glb.py) and
+  [darkstractor/glb_animation.py](darkstractor/glb_animation.py)
 - **Use:** consulted as a reference; the writer is our own implementation.
 - **Modified?:** Not applicable.
 - **What it gave us:** the GLB container (header, JSON and binary chunks and their padding), the
@@ -426,6 +428,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   common root, and a skinned mesh whose own node transform is ignored. For the materials: PNG
   images inside the binary chunk, textures that repeat when they name no sampler, `MASK` with its
   cutoff, `doubleSided`, and normal maps with +X right, +Y up and no use for an alpha channel.
+  For the animations: samplers whose times are in seconds and declare their minimum and maximum,
+  linear interpolation by default, which for rotations is spherical along the shortest arc, no
+  two channels on the same property, and nodes that keep their own pose when nothing moves them.
   How the game's axes, bones, weights, normal maps and materials map onto it was measured on the
   installed game.
 
@@ -438,15 +443,21 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Verified in:** the `LICENSE` file of that clone, checked on 2026-12-29.
 - **Redistribution:** **No — only consulted.** Nothing of it is tracked here.
 - **Added:** 2026-12-29
-- **Where it is used:** [darkstractor/rigs.py](darkstractor/rigs.py),
+- **Where it is used:** [darkstractor/formats/anm.py](darkstractor/formats/anm.py),
+  [darkstractor/rigs.py](darkstractor/rigs.py),
   [darkstractor/export_glb.py](darkstractor/export_glb.py) and the string hashes kept by
   [darkstractor/formats/bod.py](darkstractor/formats/bod.py)
 - **Use:** consulted as a reference; rewritten without NumPy, which this project does not use.
 - **Modified?:** Not applicable.
 - **What it gave us:** that the 8-byte hash stored with each BOD string is what the `.anm`
   animations use to name bones; the idea of finding the skeleton of a model by how many of its
-  bones each `.o3d` covers; and an independent evaluator of poses, against which the exported
-  skeletons were checked. Its own `CREDITS.md` lists the sources it started from.
+  bones each `.o3d` covers; the whole layout of the `.anm` files (`formats/animation.py` and
+  `docs/animaciones.md`): tracks, compressed turns and positions, key times and the direction of
+  the quaternions, which it had checked against the routines of the game; and an independent
+  evaluator of poses, against which the exported skeletons and animations were checked. The
+  reader here gives the same values for all the clips of the game. That one flag marks the
+  additive clips, and how they add to a pose, was worked out here. Its own `CREDITS.md` lists the
+  sources it started from.
 
 ### OpenGL 1.1 specification
 

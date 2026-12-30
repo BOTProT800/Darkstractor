@@ -16,6 +16,11 @@ En 542 de ellos la postura del ``.o3d`` es la de bind del ``.2``. En los demás
 algún hueso difiere, y en 133, casi todos armas, no coincide ninguno: el arma
 está modelada en el origen y el hueso, en la mano de Death. Al exportar manda
 siempre el ``.2``, para que el modelo en reposo salga como está modelado.
+
+Un clip dice dónde está cada nodo respecto a su padre, así que para animar un
+modelo hacen falta también los nodos de los que cuelga. Los tiene siempre que
+sale entera su rama; en esos 133 se añaden al llevar clips, y solo ellos: de la
+raíz al arma hay entre 7 y 19 nodos, y en la rama entera de Death, 164.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from .formats.object3d import (
     Node,
     Quaternion,
     Vector,
+    ancestry,
     decompose,
     invert,
     multiply,
@@ -52,6 +58,10 @@ from .service import MEMORY_READ_LIMIT, OBJECT_TYPE, read_obp_members
 
 #: Paquetes donde se busca un esqueleto que no está en el del modelo.
 SHARED_FOLDER = "/characters/"
+
+#: El nodo en el que los clips guardan lo que avanza el personaje. Casi siempre
+#: está suelto, sin nada colgado, y el juego lo lee aparte.
+MOTION_NODE = "Node Motion"
 
 #: Cuánto pueden separarse la postura de un ``.o3d`` y la de bind de un ``.2``
 #: para darlas por iguales: unidades del juego (Death mide unas 64) y, en el
@@ -131,7 +141,7 @@ def _joint(name: str, parent: int, local: Matrix, world: Matrix) -> Joint:
     return Joint(name, parent, *decompose(local), world)
 
 
-def build_skeleton(bones: Sequence[Bone], rig: Rig | None) -> list[Joint]:
+def build_skeleton(bones: Sequence[Bone], rig: Rig | None, *, animated: bool = False) -> list[Joint]:
     """El esqueleto de un modelo, cada nodo detrás de su padre.
 
     Sin ``rig`` salen los huesos sueltos en su postura de bind. Si coincide la
@@ -140,6 +150,9 @@ def build_skeleton(bones: Sequence[Bone], rig: Rig | None) -> list[Joint]:
     huesos que difieren se ponen en su postura de bind y arrastran a lo que
     cuelga de ellos. Si no coincide ninguno, solo salen los huesos del modelo,
     colgados unos de otros como en el ``rig``.
+
+    Con ``animated`` salen además los nodos que piden los clips: `MOTION_NODE`
+    y, si no coincidía ninguna postura, aquellos de los que cuelgan los huesos.
     """
     binds = {bone.name: _bind(bone) for bone in bones}
     if rig is None:
@@ -149,7 +162,8 @@ def build_skeleton(bones: Sequence[Bone], rig: Rig | None) -> list[Joint]:
     #: Para cada nodo del rig, el que hace de él al exportar; -1 si ninguno.
     exported: list[int] = []
 
-    if len(misplaced) == len(binds):
+    apart = len(misplaced) == len(binds)
+    if apart and not animated:
         for node in rig.nodes:
             parent = exported[node.parent] if node.parent >= 0 else -1
             if node.name in binds:
@@ -160,14 +174,20 @@ def build_skeleton(bones: Sequence[Bone], rig: Rig | None) -> list[Joint]:
             exported.append(parent)
         return joints
 
-    roots: list[int] = []
-    for position, node in enumerate(rig.nodes):
-        roots.append(position if node.parent < 0 else roots[node.parent])
-    wanted = {root for root, node in zip(roots, rig.nodes) if node.name in binds}
+    if apart:
+        wanted = ancestry(rig.nodes, binds)
+    else:
+        roots: list[int] = []
+        for position, node in enumerate(rig.nodes):
+            roots.append(position if node.parent < 0 else roots[node.parent])
+        branches = {root for root, node in zip(roots, rig.nodes) if node.name in binds}
+        wanted = {position for position, root in enumerate(roots) if root in branches}
+    if animated:
+        wanted |= ancestry(rig.nodes, (MOTION_NODE,))
     #: Nodos que ya no están donde dice el rig.
     moved: set[int] = set()
-    for root, node in zip(roots, rig.nodes):
-        if root not in wanted:
+    for position, node in enumerate(rig.nodes):
+        if position not in wanted:
             exported.append(-1)
             continue
         parent = exported[node.parent] if node.parent >= 0 else -1

@@ -11,9 +11,10 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 
+from .clips import Clip, choose_among
 from .errors import CancelledError, DarkstractorError
 from .export_dialog import ExportDialog
-from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs
+from .export_glb import TEXTURE_MAX_SIDE, GlbBatch, export_glbs, find_animations
 from .fonts import UiFonts
 from .formats import dds
 from .gl import GLUnavailable
@@ -87,6 +88,8 @@ class DarkstractorApp(tk.Tk):
         self.model_thread: threading.Thread | None = None
         #: Lo que enseña el visor 3D, para exportarlo desde allí.
         self.model_entry: Entry | None = None
+        #: El refresco de la lista que espera a que se acabe de escribir el filtro.
+        self.refresh_timer: str | None = None
 
         saved = load_settings()
         # La CLI ya resolvió --lang antes de llegar aquí; sin ella manda lo
@@ -116,7 +119,7 @@ class DarkstractorApp(tk.Tk):
         self._configure_styles()
         self._build_ui()
         self._apply_language()
-        self.filter_var.trace_add("write", lambda *_: self.after(180, self._refresh_entries))
+        self.filter_var.trace_add("write", lambda *_: self._refresh_later())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_messages)
         # Analizar a ciegas recibía al usuario con un diálogo de error cuando el
@@ -574,7 +577,20 @@ class DarkstractorApp(tk.Tk):
         # La nota es una clave: se traduce cada vez que se pinta el estado.
         self._set_status("status.archive", name=archive.name, note=lambda: t(archive.note))
 
+    def _refresh_later(self) -> None:
+        """Rehace la lista cuando se deja de escribir en el filtro."""
+        self._drop_refresh()
+        self.refresh_timer = self.after(180, self._refresh_entries)
+
+    def _drop_refresh(self) -> None:
+        if self.refresh_timer is not None:
+            self.after_cancel(self.refresh_timer)
+            self.refresh_timer = None
+
     def _refresh_entries(self) -> None:
+        # Abrir un paquete vacía el filtro y rehace la lista: el refresco que eso
+        # dejaba pendiente llegaba después y tapaba el texto del estado.
+        self._drop_refresh()
         if not self.current_archive:
             return
         needle = self.filter_var.get().strip().casefold()
@@ -830,11 +846,13 @@ class DarkstractorApp(tk.Tk):
             self._ask_export([self.model_entry], self.model_window)
 
     def _ask_export(self, entries: list[Entry], parent: tk.Misc, *, ignored: int = 0) -> None:
-        def accepted(scale: float, side: int) -> None:
+        archives = list(self.archives)
+
+        def accepted(scale: float, side: int, clips: list[Clip]) -> None:
             self.glb_scale, self.glb_texture_side = scale, side
             if ignored:
                 self._append_log(t("log.glb_ignored", count=ignored))
-            self._export(entries)
+            self._export(entries, clips)
 
         ExportDialog(
             parent,
@@ -842,10 +860,11 @@ class DarkstractorApp(tk.Tk):
             output=Path(self.output_var.get()).expanduser(),
             scale=self.glb_scale,
             side=self.glb_texture_side,
+            search=lambda cancel: find_animations(entries, archives, cancel=cancel),
             on_accept=accepted,
         )
 
-    def _export(self, entries: list[Entry]) -> None:
+    def _export(self, entries: list[Entry], clips: list[Clip]) -> None:
         output = Path(self.output_var.get()).expanduser()
         archives = list(self.archives)
         policy, scale, side = self._collision_policy(), self.glb_scale, self.glb_texture_side
@@ -868,6 +887,7 @@ class DarkstractorApp(tk.Tk):
                 policy=policy,
                 scale=scale,
                 max_side=side,
+                clips=choose_among(clips) if clips else None,
                 cancel=self.cancel_event,
                 progress=progress,
                 log=self._log,

@@ -140,6 +140,17 @@ MESSAGES: dict[str, str] = {
     "export.bad_scale": "The scale has to be a number greater than 0.",
     "export.side": "Largest texture",
     "export.side_hint": "A 2048 px texture takes about three seconds, and a 4096 px one more than ten.",
+    "export.clips": "ANIMATIONS",
+    "export.clips_time": "Length",
+    "export.clips_all": "All",
+    "export.clips_none": "None",
+    "export.clips_additive": "additive",
+    "export.clips_searching": "Looking for the ones that fit…  {count:,}",
+    "export.clips_found": "{count:,} that fit",
+    "export.clips_empty": "None that fits",
+    "export.clips_failed": "The animations could not be looked for: {error}",
+    "export.clips_chosen": "{count:,} chosen, about {size} more",
+    "export.clips_nothing": "None chosen: exported without animations",
     "export.start": "Export",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "model",
@@ -176,6 +187,11 @@ MESSAGES: dict[str, str] = {
     "log.glb_loose_bones": "The skeleton of {name} was not found: its {count} bones come out without a hierarchy",
     "log.glb_missing": "{name} uses {count} parts from other packages, which are not exported",
     "log.glb_covered": "{name} is not exported again: the .o3d with its name already carries it whole",
+    "log.glb_clips": "{name} carries {count:,} animations",
+    "log.glb_no_clips": "{name} carries no animations: none of those asked for fits it",
+    "log.glb_loose_tracks": (
+        "{count:,} tracks of the animations of {name} move nodes its skeleton does not have, and are left out"
+    ),
     "log.glb_failed": "{name} was not exported: {error}",
     "log.glb_ignored": "{count} selected entries are neither models nor objects and are not exported",
     "log.extracted": "Extracted: {name}",
@@ -276,6 +292,14 @@ MESSAGES: dict[str, str] = {
     "error.bod_object_flag": "Unknown BOD object marker 0x{flag:02x} at 0x{offset:x}",
     "error.bod_container_flag": "Unknown BOD container marker 0x{flag:02x} at 0x{offset:x}",
     "error.bod_type": "Unknown BOD value type 0x{kind:02x} at 0x{offset:x}",
+    # Errores de animaciones .anm.
+    "error.anm_signature": "The file does not start with the ANM signature",
+    "error.anm_version": "Animation version {version} with byte order {order} is not supported",
+    "error.anm_header": "The animation header is not consistent",
+    "error.anm_flags": "Unknown track flags 0x{flags:02x} at 0x{offset:x}",
+    "error.anm_curve": "The animation curve at 0x{offset:x} is not consistent",
+    "error.anm_times": "The animation curve at 0x{offset:x} repeats a frame",
+    "error.anm_truncated": "The animation is truncated at 0x{offset:x}",
     # Errores de modelos .2.
     "error.model_header": "The model header is not consistent",
     "error.model_header_end": "The model header does not end where its geometry begins",
@@ -306,9 +330,16 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "extract only the internal members that contain this text",
     "cli.raw_help": "do not decompress the OBP segments",
     "cli.skip_space_help": "extract without checking the free space (the reserve is pessimistic)",
-    "cli.glb_help": "export models and objects to GLB, with their skeleton and textures",
+    "cli.glb_help": "export models and objects to GLB, with their skeleton, textures and animations",
     "cli.glb_filter_help": "text contained in the package path",
     "cli.glb_inner_help": "export only the .2 and .o3d whose name contains this text",
+    "cli.glb_clips_help": (
+        "add the animations with this name that fit the model; accepts * and ? and can be repeated "
+        "(clips lists the names)"
+    ),
+    "cli.clips_help": "show the animations that fit each model or object",
+    "cli.clips_inner_help": "look only at the .2 and .o3d whose name contains this text",
+    "cli.no_clips": "no animation fits those models",
     "cli.scale_help": "number the game's units are multiplied by (1 by default)",
     "cli.side_help": "largest side of the textures, in pixels ({side} by default)",
     "cli.bad_scale": "the scale has to be a number greater than 0",

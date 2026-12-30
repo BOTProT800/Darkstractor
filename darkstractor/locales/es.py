@@ -137,6 +137,17 @@ MESSAGES: dict[str, str] = {
     "export.bad_scale": "La escala tiene que ser un número mayor que 0.",
     "export.side": "Textura más grande",
     "export.side_hint": "Una textura de 2048 px tarda unos tres segundos, y una de 4096 px, más de diez.",
+    "export.clips": "ANIMACIONES",
+    "export.clips_time": "Duración",
+    "export.clips_all": "Todas",
+    "export.clips_none": "Ninguna",
+    "export.clips_additive": "aditiva",
+    "export.clips_searching": "Buscando las compatibles…  {count:,}",
+    "export.clips_found": "{count:,} compatibles",
+    "export.clips_empty": "Ninguna compatible",
+    "export.clips_failed": "No se pudieron buscar las animaciones: {error}",
+    "export.clips_chosen": "{count:,} elegidas, unos {size} más",
+    "export.clips_nothing": "Ninguna elegida: se exporta sin animaciones",
     "export.start": "Exportar",
     # Tipos de recurso OBP. Los formatos (DDS, BMAT…) no llevan clave.
     "kind.model": "modelo",
@@ -173,6 +184,11 @@ MESSAGES: dict[str, str] = {
     "log.glb_loose_bones": "No se encontró el esqueleto de {name}: sus {count} huesos salen sin jerarquía",
     "log.glb_missing": "{name} usa {count} piezas de otros paquetes, que no se exportan",
     "log.glb_covered": "{name} no se repite: el .o3d con su nombre ya lo lleva entero",
+    "log.glb_clips": "{name} lleva {count:,} animaciones",
+    "log.glb_no_clips": "{name} no lleva animaciones: ninguna de las pedidas vale para él",
+    "log.glb_loose_tracks": (
+        "{count:,} pistas de las animaciones de {name} mueven nodos que su esqueleto no tiene, y se omiten"
+    ),
     "log.glb_failed": "{name} no se exportó: {error}",
     "log.glb_ignored": "{count} entradas seleccionadas no son modelos ni objetos y no se exportan",
     "log.extracted": "Extraído: {name}",
@@ -273,6 +289,14 @@ MESSAGES: dict[str, str] = {
     "error.bod_object_flag": "Marca de objeto BOD desconocida 0x{flag:02x} en 0x{offset:x}",
     "error.bod_container_flag": "Marca de contenedor BOD desconocida 0x{flag:02x} en 0x{offset:x}",
     "error.bod_type": "Tipo de valor BOD desconocido 0x{kind:02x} en 0x{offset:x}",
+    # Errores de animaciones .anm.
+    "error.anm_signature": "El archivo no empieza por la firma ANM",
+    "error.anm_version": "Versión de animación {version}, con orden de bytes {order}, no soportada",
+    "error.anm_header": "La cabecera de la animación no es coherente",
+    "error.anm_flags": "Marcas de pista desconocidas 0x{flags:02x} en 0x{offset:x}",
+    "error.anm_curve": "La curva de animación en 0x{offset:x} no es coherente",
+    "error.anm_times": "La curva de animación en 0x{offset:x} repite un fotograma",
+    "error.anm_truncated": "La animación está truncada en 0x{offset:x}",
     # Errores de modelos .2.
     "error.model_header": "La cabecera del modelo no es coherente",
     "error.model_header_end": "La cabecera del modelo no acaba donde empieza su geometría",
@@ -305,9 +329,16 @@ MESSAGES: dict[str, str] = {
     "cli.inner_filter_help": "extraer solo miembros internos que contengan este texto",
     "cli.raw_help": "no descomprimir los segmentos OBP",
     "cli.skip_space_help": "extraer sin comprobar el espacio libre (la reserva es pesimista)",
-    "cli.glb_help": "exportar modelos y objetos a GLB, con su esqueleto y sus texturas",
+    "cli.glb_help": "exportar modelos y objetos a GLB, con su esqueleto, sus texturas y sus animaciones",
     "cli.glb_filter_help": "texto contenido en la ruta del paquete",
     "cli.glb_inner_help": "exportar solo los .2 y .o3d cuyo nombre contenga este texto",
+    "cli.glb_clips_help": (
+        "añadir las animaciones con este nombre que valgan para el modelo; admite * y ? y se puede repetir "
+        "(los nombres los da clips)"
+    ),
+    "cli.clips_help": "mostrar las animaciones que valen para cada modelo u objeto",
+    "cli.clips_inner_help": "mirar solo los .2 y .o3d cuyo nombre contenga este texto",
+    "cli.no_clips": "ninguna animación vale para esos modelos",
     "cli.scale_help": "número por el que se multiplican las unidades del juego (1 por defecto)",
     "cli.side_help": "lado máximo de las texturas, en píxeles ({side} por defecto)",
     "cli.bad_scale": "la escala tiene que ser un número mayor que 0",

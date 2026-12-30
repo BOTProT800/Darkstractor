@@ -35,6 +35,9 @@ out into the output folder you pick, and the game files are left exactly as they
   the mesh, its skeleton and weights, and the colour textures and normal maps inside. The
   skeleton is found by itself, even when it lives in another package, and an `.o3d` comes out
   assembled, each static piece on its node.
+- Finds the animations that fit a model among the 6 865 `.anm` clips of the game, and puts the
+  ones you choose in its GLB with their original keys: for characters, for weapons, which follow
+  the hand that holds them, and for objects without bones, such as doors and chests.
 - Shows `.2` models and `.o3d` objects in a 3D viewer inside the interface, drawn with OpenGL
   through `ctypes`: rotate, pan and zoom with the mouse, solid or wireframe, and every part can
   be hidden. An `.o3d` is assembled as the game does it, each static piece moved onto its node,
@@ -84,6 +87,12 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
    are remembered. The progress bar advances with the textures, and **Cancel** stops the export
    without leaving a half-written file. In Blender: **File > Import > glTF 2.0**, and
    **Material Preview** to see the textures.
+8. That same window lists the animations that fit the model, by package, as it finds them: the
+   first ones at once, and the whole game in about ten seconds the first time. Tick the ones you
+   want; the filter helps to choose, and **All** and **None** act on what it shows. With none
+   ticked the model comes out without animations. In Blender each one is an action: pick it in
+   the **Action Editor**. Set the scene to 30 fps before importing, so that every key falls on a
+   whole frame.
 
 The **Split internal resources** option extracts each member under its own name. Turning it off
 keeps the secondary segments as `.obp`.
@@ -131,6 +140,17 @@ python -m darkstractor glb --output .\models --filter characters/belial --inner-
 of the `.2` or the `.o3d`. `--scale 0.03` multiplies the game's units by 0.03, and
 `--texture-size` (512, 1024, 2048 or 4096) is the largest side of the textures, 2048 by default.
 A model that fails is reported and the rest go on.
+
+List the animations that fit a model, and export it with some of them:
+
+```powershell
+python -m darkstractor clips --filter characters/belial --inner-filter belial.o3d
+python -m darkstractor glb --output .\models --filter characters/belial --inner-filter belial.o3d --clips "Run_*" --clips Idle
+```
+
+`--clips` takes the whole name of an animation, in upper or lower case, with `*` and `?` as
+wildcards, and can be repeated; `--clips "*"` takes them all. Each model only gets the ones that
+fit it.
 
 Use `--raw` to keep UPAK segments as `.obp`, and `--overwrite` to overwrite existing files, also
 with `glb`. By default, duplicates get a numeric suffix.
@@ -185,9 +205,21 @@ out.
   place — gibs, about a quarter of the scenery — comes out with those pieces stacked at the
   origin. Characters, weapons and most objects are not affected, and neither is the GLB of the
   `.o3d`, which places every piece.
-- GLB files carry no animations yet, and there is no FBX export. They take the colour texture and
-  the normal map of each material, but not its shine, its glowing parts or its effects, so ghosts
-  and fire come out solid, as in the viewer.
+- There is no FBX export, and GLB files take the colour texture and the normal map of each
+  material, but not its shine, its glowing parts or its effects, so ghosts and fire come out
+  solid, as in the viewer.
+- No file says which animations belong to a model. An animation is taken as its own when it
+  repeats the lengths of its bones, or, if it moves too little to tell, when it is in the same
+  package. A scene between two characters is listed for both, and each one takes only its part.
+- The body of a character moves in place, as the game stores it. How far it walks is in a loose
+  bone, `Node Motion`: copy its movement to the armature, or use it as the root motion node of an
+  engine.
+- An animation carries the keys of the game: positions, turns and scales. It does not carry the
+  cloth and hair that the game simulates, which only follow the bones they hang from, nor the
+  values that its effects read. 64 animations are additive, such as flinches and the shapes of the mouth: the game adds them to whatever the
+  character is doing, and here they come out added to its rest pose.
+- A model with hundreds of animations makes a heavy file: the 1 007 of Death take 50 MB. They are
+  written in about ten seconds, but Blender needs almost a minute to open them.
 - GLB files keep the game's units unless told otherwise, and glTF reads them as metres: Death
   comes out more than 60 m tall. A scale of 0.03 leaves him at almost 2 m.
 - Exporting to GLB takes its time, because the textures are decoded in Python: about three
@@ -199,7 +231,8 @@ out.
 - The skeleton of a model is chosen by its bones, because no file says which one it is: the one
   that has them all and agrees best with their pose. In the whole game a single model with bones
   (`visual_armleg.2`) has none, and its bones come out without a hierarchy. Most weapons are
-  modelled at the origin and not in Death's hand, so they carry only their own bones.
+  modelled at the origin and not in Death's hand, so they carry only their own bones. With
+  animations they also bring the ones they hang from, from the root to the hand.
 - The `.mtl` names the colour texture as a `.dds` file in the same folder. It is found there when
   the texture lives in the same package as the model and that package was extracted too;
   otherwise extract the texture by name. The `.2` files under `maps/` are not converted, neither

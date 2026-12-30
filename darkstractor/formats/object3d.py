@@ -32,7 +32,7 @@ el de su nodo, y es esta transformación la que las coloca.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 
 from .bod import CLASS_KEY
@@ -151,6 +151,17 @@ def skeleton_nodes(tree: dict, hashes: Mapping[str, int] | None = None) -> list[
             )
             parent = len(found) - 1
         pending.extend((child, parent) for child in reversed(item.get("Children") or []))
+    return found
+
+
+def ancestry(nodes: Sequence[Node], names: Container[str]) -> set[int]:
+    """Las posiciones de esos nodos y de todos los que tienen encima."""
+    found: set[int] = set()
+    for position, node in enumerate(nodes):
+        if node.name in names:
+            while position >= 0 and position not in found:
+                found.add(position)
+                position = nodes[position].parent
     return found
 
 

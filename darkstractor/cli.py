@@ -10,8 +10,9 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 
 from . import __version__
+from .clips import Clip, choose_named
 from .errors import DarkstractorError
-from .export_glb import TEXTURE_MAX_SIDE, TEXTURE_SIDES, export_glbs
+from .export_glb import TEXTURE_MAX_SIDE, TEXTURE_SIDES, export_glbs, find_animations
 from .gui import DEFAULT_GAME, MODEL_KINDS
 from .i18n import SUPPORTED_LANGUAGES, get_language, resolve_language, set_language, t
 from .models import Archive, Entry
@@ -72,6 +73,12 @@ def archive_line(name: str, kind: str, entries: int, size: int) -> str:
 def member_line(kind: str, size: int, name: str) -> str:
     """Una fila de ``members``: el tipo va en el idioma activo."""
     return f"{pad(kind_label(kind), 16)} {human_size(size):>10}  {name}"
+
+
+def clip_line(clip: Clip) -> str:
+    """Una fila de ``clips``: lo primero es el nombre, tal como lo pide ``--clips``."""
+    kind = f"  ({t('export.clips_additive')})" if clip.additive else ""
+    return f"{pad(clip.name, 44)} {clip.seconds:7.2f} s  {clip.folder}{kind}"
 
 
 def initial_language(argv: list[str] | None = None) -> str:
@@ -159,7 +166,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=TEXTURE_MAX_SIDE,
         help=t("cli.side_help", side=TEXTURE_MAX_SIDE),
     )
+    glb.add_argument("--clips", action="append", metavar="NAME", help=t("cli.glb_clips_help"))
     glb.add_argument("--overwrite", action="store_true")
+
+    clips = subparsers.add_parser("clips", help=t("cli.clips_help"))
+    clips.add_argument("--game", type=Path, default=DEFAULT_GAME)
+    clips.add_argument("--archive", help=t("cli.archive_help"))
+    clips.add_argument("--filter", required=True, help=t("cli.glb_filter_help"))
+    clips.add_argument("--inner-filter", default="", help=t("cli.clips_inner_help"))
 
     return parser
 
@@ -198,10 +212,24 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(t("cli.no_package"))
             return 0
 
-        if args.command == "glb":
+        if args.command in ("glb", "clips"):
             models = find_models(archives, args.archive, args.filter, args.inner_filter)
             if not models:
                 parser.error(t("cli.no_models"))
+
+        if args.command == "clips":
+            found = False
+            for model in models:
+                clips = [clip for part in find_animations([model], archives) for clip, _size in part]
+                if clips:
+                    found = True
+                    print(f"[{model.name}]")
+                    print(*map(clip_line, clips), sep="\n")
+            if not found:
+                raise DarkstractorError(t("cli.no_clips"))
+            return 0
+
+        if args.command == "glb":
             batch = export_glbs(
                 models,
                 archives,
@@ -209,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
                 policy="overwrite" if args.overwrite else "rename",
                 scale=args.scale,
                 max_side=args.texture_size,
+                clips=choose_named(args.clips, archives) if args.clips else None,
                 log=print,
             )
             if batch.failed and not batch.written:
