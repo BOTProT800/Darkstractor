@@ -11,6 +11,8 @@ of the tree at commit `839467e`.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Added
 
 - Export of `.2` models and `.o3d` objects to GLB (binary glTF 2.0), with the **Export GLB…**
