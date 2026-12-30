@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import io
@@ -2428,6 +2429,45 @@ class ClipTests(LanguageMixin, unittest.TestCase):
         archives = [Archive("media.upak", SCRATCH, "upak", [self._package(name, data) for name in names])]
         found = [clips[0].folder for clips in find_clips(self.puppet, archives)]
         self.assertEqual(found, ["hero_common", "hero", "tomb"])
+
+    def test_several_packages_are_read_at_once_and_come_in_order(self) -> None:
+        data = {"clip": self._clip("Root", "Spine", "Head", "Hat")}
+        packages = [self._package(f"media/world/{name}.", data) for name in "abcdef"]
+        second = threading.Event()
+
+        def read(package: Entry, *, cancel: threading.Event | None = None) -> list:
+            # El primero no acaba hasta que otro hilo ha leído ya el segundo.
+            if package is packages[0]:
+                self.assertTrue(second.wait(10))
+            found = package_clips(package, cancel=cancel)
+            if package is packages[1]:
+                second.set()
+            return found
+
+        archives = [Archive("media.upak", SCRATCH, "upak", packages)]
+        with mock.patch("darkstractor.clips.package_clips", side_effect=read):
+            found = [clips[0].folder for clips in find_clips(self.puppet, archives)]
+        self.assertEqual(found, list("abcdef"))
+
+    def test_an_error_while_reading_reaches_who_searches(self) -> None:
+        archives = [Archive("media.upak", SCRATCH, "upak", [self._package(self.OWN, {"clip": self._clip("Head")})])]
+        with mock.patch("darkstractor.clips.package_clips", side_effect=OSError("disk gone")):
+            with self.assertRaisesRegex(OSError, "disk gone"):
+                list(find_clips(self.puppet, archives))
+        self.assertEqual(list(find_clips(self.puppet, [])), [])
+
+    def test_no_module_brings_unused_libraries_into_the_executable(self) -> None:
+        """PyInstaller mete todo lo que se importe, y lo que eso importe a su vez."""
+        unwanted = {"asyncio", "concurrent", "http", "multiprocessing", "ssl", "urllib", "xml"}
+        for path in PACKAGE.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = {(node.module or "").split(".")[0]}
+                else:
+                    continue
+                self.assertEqual(names & unwanted, set(), path.name)
 
     def test_clips_are_asked_for_by_name(self) -> None:
         def clip(name: str) -> bytes:

@@ -36,10 +36,8 @@ import math
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from functools import partial
 from pathlib import PurePosixPath
 from threading import Event
 
@@ -238,6 +236,47 @@ def package_clips(package: Entry, *, cancel: Event | None = None) -> list[Clip]:
         return _known.setdefault(key, found)
 
 
+def _read_ahead(packages: Sequence[Entry], cancel: Event | None) -> Iterator[list[Clip]]:
+    """Los clips de cada paquete, en su orden, leyendo varios a la vez.
+
+    Es lo que hace un ``ThreadPoolExecutor``, pero ``concurrent.futures`` mete en
+    el ejecutable ``multiprocessing`` y, con él, bibliotecas de red que aquí no
+    se usan.
+    """
+    ready = threading.Condition()
+    done: dict[int, list[Clip] | Exception] = {}
+    waiting = iter(range(len(packages)))
+    stopped = threading.Event()
+
+    def work() -> None:
+        while not stopped.is_set():
+            with ready:
+                position = next(waiting, None)
+            if position is None:
+                return
+            found: list[Clip] | Exception
+            try:
+                found = package_clips(packages[position], cancel=cancel)
+            except Exception as error:
+                found = error
+            with ready:
+                done[position] = found
+                ready.notify_all()
+
+    for _ in range(min(_READERS, len(packages))):
+        threading.Thread(target=work, daemon=True).start()
+    try:
+        for position in range(len(packages)):
+            with ready:
+                ready.wait_for(lambda: position in done)
+                found = done.pop(position)
+            if isinstance(found, Exception):
+                raise found
+            yield found
+    finally:
+        stopped.set()
+
+
 def find_clips(
     puppet: Puppet, archives: Sequence[Archive], *, cancel: Event | None = None
 ) -> Iterator[list[Clip]]:
@@ -245,16 +284,12 @@ def find_clips(
     judge = _Judge(puppet)
     packages = [entry for archive in archives for entry in archive.entries if entry.kind == "upak-segment"]
     packages.sort(key=lambda package: not judge.near(package.name))
-    pool = ThreadPoolExecutor(_READERS)
-    try:
-        for package, clips in zip(packages, pool.map(partial(package_clips, cancel=cancel), packages)):
-            if cancel and cancel.is_set():
-                raise CancelledError(t("error.read_cancelled"))
-            fitting = judge.select(package.name, clips)
-            if fitting:
-                yield fitting
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    for package, clips in zip(packages, _read_ahead(packages, cancel)):
+        if cancel and cancel.is_set():
+            raise CancelledError(t("error.read_cancelled"))
+        fitting = judge.select(package.name, clips)
+        if fitting:
+            yield fitting
 
 
 #: Elige los clips con los que se exporta cada modelo.
