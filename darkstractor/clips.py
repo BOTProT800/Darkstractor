@@ -23,6 +23,12 @@ nodo en el esqueleto y están en un paquete del modelo, o en uno del que ya vale
 otro. En los paquetes del modelo se admite además que las longitudes difieran
 un 10 %, porque algunos clips mueven los huesos un poco de su sitio.
 
+Cuando Death abre un cofre, un solo clip lleva sus 125 pistas y las seis del
+cofre: casi ninguna es del cofre, pero están todas las suyas. Por eso en los
+paquetes del modelo basta con que el clip nombre la mitad de los nodos que lo
+mueven, siempre que alguno del paquete los mueva de verdad: la base de un
+puente también sale en los clips que lo bajan, y nunca hace nada.
+
 Los clips suelen estar en ``X_common`` cuando el modelo está en ``X``, pero las
 escenas entre dos personajes están en el paquete de cualquiera de los dos, así
 que se mira toda la instalación: 292 de sus paquetes tienen clips. Leerlos
@@ -153,6 +159,9 @@ class _Judge:
             if _ANYONE.isdisjoint(targets):
                 self._places.update(dict.fromkeys(targets, node.position))
         self._moving = frozenset(moving)
+        #: Los que mueven algo y además dicen de quién es un clip.
+        self._telling = self._moving - _ANYONE
+        self._needed = len(puppet.moving - _ANYONE)
 
     def near(self, package: str) -> bool:
         """Si el paquete es del modelo, o el que comparte con sus variantes."""
@@ -164,12 +173,20 @@ class _Judge:
     def select(self, package: str, clips: Sequence[Clip]) -> list[Clip]:
         """Los que valen de todos los clips de un paquete, que se juzgan juntos."""
         near = self.near(package)
-        verdicts = [self._fits(clip.outline, near) for clip in clips]
+        shared = near and any(self._moves(clip.outline) for clip in clips)
+        verdicts = [self._fits(clip.outline, near, shared) for clip in clips]
         doubt = near or True in verdicts
         return [clip for clip, verdict in zip(clips, verdicts) if (doubt if verdict is None else verdict)]
 
-    def _fits(self, outline: Outline, near: bool) -> bool | None:
-        """``None`` si con el clip solo no se puede saber."""
+    def _moves(self, outline: Outline) -> bool:
+        """Si el clip hace algo con el modelo, además de decir dónde está."""
+        return any(moves and target in self._telling for target, moves in zip(outline.targets, outline.moves))
+
+    def _fits(self, outline: Outline, near: bool, shared: bool) -> bool | None:
+        """``None`` si con el clip solo no se puede saber.
+
+        Con ``shared`` vale también el que lleva a la vez a otro personaje.
+        """
         if self._moving.isdisjoint(outline.targets):
             return False
         known = lengths = same = similar = 0
@@ -189,6 +206,8 @@ class _Judge:
             same += gap <= _EXACT
             similar += gap <= max(_EXACT, _SIMILAR * length)
         half = 2 * known >= sum(target not in _ANYONE for target in outline.targets)
+        if shared and not half:
+            half = 2 * len(self._telling.intersection(outline.targets)) >= self._needed
         if not outline.flags & ADDITIVE:
             if lengths >= _ENOUGH and 2 * same >= lengths:
                 return True

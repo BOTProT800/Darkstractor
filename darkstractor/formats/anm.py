@@ -170,8 +170,10 @@ class Outline:
     targets: tuple[Target, ...]
     #: Tres números por pista: la posición del nodo si el clip la deja quieta, o NaN.
     places: array.array
-    #: Claves de cada pista, contando como una las de una curva que no cambia.
+    #: Claves de cada pista, contando como una las de una posición que no cambia.
     keys: array.array
+    #: Un 1 por cada pista que hace algo más que dejar quieto su nodo.
+    moves: bytes
     #: Los nodos a los que el clip pone escala, que son pocos.
     scaled: frozenset[Target]
 
@@ -370,18 +372,30 @@ def parse_anm(data: bytes, targets: Container[Target] | None = None) -> Animatio
     return Animation(name, fps, frame_count, flags, tracks)
 
 
+def _turning(data: bytes, span: _Span) -> bool:
+    """Si alguna clave de un giro es distinta de las demás, sin descomprimirlas."""
+    count, first, corrections = span
+    if data[corrections : corrections + 3 * count] != data[corrections : corrections + 3] * count:
+        return True
+    # Del cuarto byte de cada tramo solo cuentan los 2 bits del componente que falta.
+    head = (data[first : first + 3], data[first + 3] >> 6)
+    return any((data[at : at + 3], data[at + 3] >> 6) != head for at in range(first + 4, corrections, 4))
+
+
 def read_outline(data: bytes) -> Outline:
     """Lee qué nodos mueve un clip, diez veces más deprisa que `parse_anm`."""
     name, fps, frame_count, flags, position = _header(data)
     targets: list[Target] = []
     places = array.array("f")
     keys = array.array("I")
+    moves = bytearray()
     scaled = set()
     for target, kind, turn, place, growth in _tracks(data, position):
         targets.append(target)
         if growth:
             scaled.add(target)
         total = turn[0] if turn else 0
+        still = total < 2 or not _turning(data, turn)
         fixed = (math.nan,) * 3
         if place:
             count, segment, corrections = place
@@ -392,9 +406,11 @@ def read_outline(data: bytes) -> Outline:
                 fixed = [(base * 0.5 + ((item ^ 128) - 128) * 0.032) * unit for base, item in zip(bases, first)]
                 count = 1
             total += count
+            still = still and count == 1
         places.extend(fixed)
         keys.append(total + (growth[0] if growth else 0))
-    return Outline(name, fps, frame_count, flags, tuple(targets), places, keys, frozenset(scaled))
+        moves.append(not still or bool(growth))
+    return Outline(name, fps, frame_count, flags, tuple(targets), places, keys, bytes(moves), frozenset(scaled))
 
 
 def compose(track: Track, position: Vector, rotation: Quaternion) -> Track:

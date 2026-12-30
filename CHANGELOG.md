@@ -34,7 +34,8 @@ of the tree at commit `839467e`.
 - GLB files carry the animations you choose. The export window lists the ones that fit the model,
   by package, with a filter and the size they will add; on the command line, the new `clips`
   subcommand lists them and `glb --clips NAME` adds them, with `*` and `?` as wildcards. They are
-  found by the lengths of the bones, which tells apart skeletons that share the same bone names.
+  found by the lengths of the bones, which tells apart skeletons that share the same bone names. An
+  animation with two actors, such as Death opening a chest, is listed for both.
 - A reader for the `.anm` animations of the game: turns, positions and scales, in pure Python. The
   keys go into the GLB as they are, without resampling, and what the character advances is kept in
   its `Node Motion` bone. Objects without bones, such as doors and chests, move too, and the

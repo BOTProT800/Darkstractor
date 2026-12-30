@@ -210,7 +210,8 @@ out.
   solid, as in the viewer.
 - No file says which animations belong to a model. An animation is taken as its own when it
   repeats the lengths of its bones, or, if it moves too little to tell, when it is in the same
-  package. A scene between two characters is listed for both, and each one takes only its part.
+  package. A scene between two characters is listed for both, and each one takes only its part;
+  so is the one in which Death opens a chest.
 - The body of a character moves in place, as the game stores it. How far it walks is in a loose
   bone, `Node Motion`: copy its movement to the armature, or use it as the root motion node of an
   engine.

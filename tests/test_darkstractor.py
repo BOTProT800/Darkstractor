@@ -2351,6 +2351,19 @@ class AnmTests(LanguageMixin, unittest.TestCase):
         # Una posición quieta cuenta como una clave, aunque el juego la repita.
         self.assertEqual(list(outline.keys), [2 + 1, 1 + 2 + 1])
 
+    def test_the_outline_tells_which_nodes_move(self) -> None:
+        turn, other, place = turn_about(0, 10.0), turn_about(0, 20.0), (0.0, 1.0, 12.0)
+        cases = [
+            ("a single key", AnmKeys("Head", {0: turn}, {0: place}), False),
+            ("the same key twice", AnmKeys("Head", {0: turn, 5: turn}, {0: place, 5: place}), False),
+            ("it turns", AnmKeys("Head", {0: turn, 5: other}, {0: place}), True),
+            ("it goes elsewhere", AnmKeys("Head", {0: turn}, {0: place, 5: (0.0, 1.0, 13.0)}), True),
+            ("it grows", AnmKeys("Head", {0: turn}, {0: place}, {0: (2.0, 2.0, 2.0)}), True),
+        ]
+        for label, track, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(read_outline(make_anm("Run", [track], frames=6)).moves, bytes([expected]))
+
     def test_an_additive_track_is_laid_over_the_pose(self) -> None:
         pose = Node("Head", -1, (1.0, 2.0, 3.0), (0.0, 0.0, 90.0))
         turn = turn_about(0, 40.0)
@@ -2444,6 +2457,10 @@ class ClipTests(LanguageMixin, unittest.TestCase):
             ("too little to tell, elsewhere", far, self._clip("Node Motion", "Head"), False),
             ("with most of its nodes moving", self.OWN, self._clip("Head", "Hat", moving=("Root", "Spine", "Camera")), True),
             ("mostly about somebody else", self.OWN, self._clip("Head", others=2), False),
+            ("somebody else opens it", self.OWN, self._clip(others=20, moving=("Spine", "Head")), True),
+            ("somebody else opens it, elsewhere", far, self._clip(others=20, moving=("Spine", "Head")), False),
+            ("somebody else moves a bit of it", self.OWN, self._clip(others=20, moving=("Head",)), False),
+            ("it is there, but does nothing", self.OWN, self._clip("Spine", "Head", others=20), False),
             ("additive, at home", shared, self._clip(*body, stretch=0.0, flags=2), True),
             ("additive, elsewhere", far, self._clip(*body, stretch=0.0, flags=2), False),
         ]
@@ -2458,6 +2475,14 @@ class ClipTests(LanguageMixin, unittest.TestCase):
             "flinch": self._clip(*body, stretch=0.0, flags=2), "nod": self._clip("Head"), "run": self._clip(*body),
         })
         self.assertEqual(len(choose_among(package_clips(package))(self.puppet)), 3)
+
+    def test_the_pose_of_an_open_chest_comes_with_the_clip_that_opens_it(self) -> None:
+        package = self._package(self.OWN, {
+            "open": self._clip(others=20, moving=("Spine", "Head")),
+            "opened": self._clip("Spine", "Head", others=20),
+            "walk": self._clip(others=20),
+        })
+        self.assertEqual(len(choose_among(package_clips(package))(self.puppet)), 2)
 
     def test_the_packages_of_the_model_go_first(self) -> None:
         data = {"clip": self._clip("Root", "Spine", "Head", "Hat")}
