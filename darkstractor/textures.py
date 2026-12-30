@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 BOTProT800
 # SPDX-License-Identifier: MIT
 
-"""Texturas de color para el visor 3D.
+"""Las texturas de una escena, para el visor 3D y para exportarla.
 
 Se sigue la misma cadena que el juego: el material de cada tramo de la malla
 lleva a su ``.bmat``, el ``.bmat`` nombra en ``DiffuseMap1`` (o en otro
@@ -12,10 +12,14 @@ primera vez que hace falta (poco más de un segundo: solo lee las tablas de
 los paquetes). El índice recoge también los ``.bmat``: en los escenarios la
 mayoría de los materiales vive en otro paquete.
 
+La búsqueda (`find_textures`) sirve igual al visor y a la exportación a GLB,
+que se lleva los DDS tal cual y también los mapas de normales. Lo demás es del
+visor.
+
 Todo esto corre en el hilo de trabajo. Al de la interfaz le llega cada textura
 lista para OpenGL: el nivel DXT1, DXT3 o DXT5 tal cual, si el controlador
 admite S3TC, o los píxeles que da `formats/dds.py` reducidos a 512 px como en
-la vista previa, si no. Solo se usa la textura de color.
+la vista previa, si no. El visor solo usa la textura de color.
 
 El alfa solo se usa para recortar en los sombreadores de personaje
 (``d2_character…``) y en los ``…_1bit…``: medido sobre el juego, ahí el alfa
@@ -37,7 +41,7 @@ from .errors import FormatError
 from .formats import dds
 from .formats.bod import parse_bod
 from .formats.deathinitive_obp import DeathinitiveObp, parse_deathinitive_obp
-from .formats.material import diffuse_texture
+from .formats.material import diffuse_texture, is_two_sided, normal_texture
 from .models import Archive, Entry
 from .preview import PREVIEW_MAX_SIDE
 from .scene import Scene
@@ -88,6 +92,28 @@ class TextureSet:
     @property
     def found(self) -> int:
         return len(self.by_material)
+
+
+@dataclass(frozen=True, slots=True)
+class MaterialLook:
+    """Lo que un ``.bmat`` dice del aspecto de su material."""
+
+    #: Nombres de sus texturas, en minúsculas y sin extensión.
+    colour: str | None
+    normal: str | None
+    #: El alfa de la textura de color es una máscara de recorte.
+    cutout: bool
+    two_sided: bool
+
+
+@dataclass(slots=True)
+class SceneTextures:
+    #: Cada material que se encontró, por su nombre en minúsculas.
+    materials: dict[str, MaterialLook]
+    #: Los DDS que se encontraron, por el nombre que usa `MaterialLook`.
+    files: dict[str, bytes]
+    #: Materiales distintos que pide la escena.
+    wanted: int
 
 
 def _key(name: str, extension: str) -> str:
@@ -213,19 +239,22 @@ def prepare_texture(name: str, data: bytes, options: TextureOptions, *, cutout: 
     return TextureImage(name, image.width, image.height, 0, image.rgb, False, False, header.label)
 
 
-def load_textures(
+def find_textures(
     scene: Scene,
     entry: Entry,
     archives: list[Archive],
-    options: TextureOptions,
     *,
+    normals: bool = False,
     cancel: Event | None = None,
-) -> TextureSet:
-    """Busca la textura de color de cada material de la escena y la prepara."""
-    materials: dict[str, str] = {}
+) -> SceneTextures:
+    """Busca el material y las texturas de cada tramo de la escena.
+
+    Con ``normals`` trae también los mapas de normales, que el visor no usa.
+    """
+    wanted: dict[str, str] = {}
     for part in scene.parts:
         for name in part.materials:
-            materials.setdefault(name.casefold(), name)
+            wanted.setdefault(name.casefold(), name)
     reader = _Reader(cancel)
     own_segment = _segment_of(entry)
     own = reader.table(own_segment)
@@ -245,38 +274,49 @@ def load_textures(
         return index.find(type_id, name, near=near)
 
     material_places = {
-        key: place for key in materials if (place := locate(MATERIAL_TYPE, key, own_segment)) is not None
+        key: place for key in wanted if (place := locate(MATERIAL_TYPE, key, own_segment)) is not None
     }
-    texture_of: dict[str, tuple[str, bool]] = {}
+    materials: dict[str, MaterialLook] = {}
+    texture_places: dict[str, _Location] = {}
     for key, data in reader.read(material_places).items():
         try:
             tree = parse_bod(data)
         except FormatError:
             continue
-        texture = diffuse_texture(tree)
-        if texture:
-            texture_of[key] = (_key(texture, ".dds"), uses_cutout(tree))
+        names = [diffuse_texture(tree), normal_texture(tree) if normals else None]
+        colour, normal = (_key(name, ".dds") if name else None for name in names)
+        materials[key] = MaterialLook(colour, normal, uses_cutout(tree), is_two_sided(tree))
+        for texture in (colour, normal):
+            if texture and texture not in texture_places:
+                place = locate(TEXTURE_TYPE, texture, material_places[key].segment)
+                if place is not None:
+                    texture_places[texture] = place
+    return SceneTextures(materials, reader.read(texture_places), len(wanted))
 
-    texture_places: dict[str, _Location] = {}
-    for key, (texture, _cutout) in texture_of.items():
-        if texture not in texture_places:
-            place = locate(TEXTURE_TYPE, texture, material_places[key].segment)
-            if place is not None:
-                texture_places[texture] = place
-    contents = reader.read(texture_places)
 
+def load_textures(
+    scene: Scene,
+    entry: Entry,
+    archives: list[Archive],
+    options: TextureOptions,
+    *,
+    cancel: Event | None = None,
+) -> TextureSet:
+    """Busca la textura de color de cada material de la escena y la prepara."""
+    found = find_textures(scene, entry, archives, cancel=cancel)
     prepared: dict[tuple[str, bool], TextureImage] = {}
     by_material: dict[str, TextureImage] = {}
-    for key, (texture, cutout) in texture_of.items():
-        if texture not in contents:
+    for key, look in found.materials.items():
+        if look.colour is None or look.colour not in found.files:
             continue
-        if (texture, cutout) not in prepared:
+        use = (look.colour, look.cutout)
+        if use not in prepared:
             try:
-                prepared[(texture, cutout)] = prepare_texture(texture, contents[texture], options, cutout=cutout)
+                prepared[use] = prepare_texture(look.colour, found.files[look.colour], options, cutout=look.cutout)
             except FormatError:
                 continue
-        by_material[key] = prepared[(texture, cutout)]
-    return TextureSet(by_material, len(materials))
+        by_material[key] = prepared[use]
+    return TextureSet(by_material, found.wanted)
 
 
 def _segment_of(entry: Entry) -> Entry:

@@ -39,7 +39,10 @@ class GlbWriter:
         #: Nodos de primer nivel de la escena.
         self.roots: list[int] = []
         self._lists: dict[str, list[dict]] = {
-            name: [] for name in ("nodes", "meshes", "skins", "materials", "accessors", "bufferViews")
+            name: []
+            for name in (
+                "nodes", "meshes", "skins", "materials", "textures", "images", "accessors", "bufferViews",
+            )
         }
         self._chunks: list[bytes] = []
         self._size = 0
@@ -71,6 +74,14 @@ class GlbWriter:
             self._chunks.append(bytes(padding))
         self._size += len(data) + padding
         return self.add("bufferViews", view)
+
+    def add_texture(self, png: bytes, name: str) -> int:
+        """Incrusta una imagen PNG y devuelve la textura que la usa.
+
+        Sin ``sampler``, glTF la repite en los dos ejes, como el juego.
+        """
+        image = self.add("images", {"name": name, "mimeType": "image/png", "bufferView": self.add_view(png)})
+        return self.add("textures", {"source": image})
 
     def add_accessor(
         self,

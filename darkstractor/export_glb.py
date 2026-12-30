@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 BOTProT800
 # SPDX-License-Identifier: MIT
 
-"""Exportación de un ``.2`` o de un ``.o3d`` a GLB, con su esqueleto.
+"""Exportación de un ``.2`` o de un ``.o3d`` a GLB, con su esqueleto y sus texturas.
 
 Parte de la misma escena que dibuja el visor (`scene.py`), así que un ``.o3d``
 sale con cada pieza en su sitio, colgada de su nodo. Las piezas con huesos van
@@ -27,20 +27,38 @@ Medido sobre los 738 modelos con huesos de ``media/``: en reposo cada vértice
 queda a menos de 0,11 unidades de donde lo pone el ``.2``, salvo en cinco
 modelos, donde llega a 0,62. Las unidades son las del juego, sin convertir a
 metros, que es lo que supone glTF.
+
+Las texturas van dentro del GLB como PNG, porque glTF no admite DDS. De cada
+material salen la de color y el mapa de normales; ni el brillo, que glTF modela
+de otra manera, ni los efectos. El alfa de la de color solo se usa donde es una
+máscara de recorte (ver `textures.py`): en el resto guarda otra cosa.
+
+El mapa de normales se cambia en dos puntos:
+
+- El verde se invierte. En el juego apunta hacia abajo en la imagen, como en
+  Direct3D, y en glTF hacia arriba. Se midió en 952 mapas con una propiedad de
+  cualquier relieve: la pendiente en X cambia a lo largo de Y lo mismo que la
+  pendiente en Y a lo largo de X. Con el verde hacia abajo cuadra en 887 y con
+  el verde hacia arriba, en 21. El rojo va hacia +U en los dos.
+- El azul se calcula de los otros dos. En casi todos los mapas ya sale lo mismo,
+  pero hay texturas grises que hacen de mapa liso (``Z2_FlatGray``) y otras con
+  el azul a medias, y con ellas un programa que lo lea vería el modelo negro.
 """
 
 from __future__ import annotations
 
 import array
+import functools
 import math
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from threading import Event
 
 from . import __version__
-from .errors import CancelledError
+from .errors import CancelledError, FormatError
+from .formats import dds
 from .formats.glb import F32, INDICES, U8, U16, U32, VERTICES, GlbWriter
 from .formats.model import Bone, VertexArray, finite
 from .formats.object3d import IDENTITY, Matrix, invert, node_quaternion
@@ -49,6 +67,7 @@ from .models import Archive, Entry
 from .rigs import Joint, Rig, bind_inverse, build_skeleton, find_rig
 from .scene import Scene, ScenePart, load_scene
 from .service import destination_for
+from .textures import CUTOUT_THRESHOLD, SceneTextures, find_textures
 
 #: El eje del juego del que sale cada eje de glTF, y su signo.
 _AXES = ((0, -1.0), (2, 1.0), (1, 1.0))
@@ -57,6 +76,13 @@ _AXES = ((0, -1.0), (2, 1.0), (1, 1.0))
 _UNIT_TOLERANCE = 1e-3
 #: Diferencia a partir de la cual dos poses de bind del mismo hueso son otras.
 _SAME_BIND = 1e-3
+
+#: Lado máximo de una textura exportada. Decodificar una de 2048 px lleva unos
+#: tres segundos; una de 4096, más de diez.
+TEXTURE_MAX_SIDE = 2048
+#: Compresión de los PNG: por encima de 6 tardan más y no ocupan menos.
+_PNG_COMPRESSION = 6
+_INVERTED = bytes(range(255, -1, -1))
 
 
 @dataclass(slots=True)
@@ -67,6 +93,9 @@ class GlbResult:
     rig: Rig | None
     #: Nodos del esqueleto exportado; 0 si el modelo no tiene huesos.
     joints: int
+    #: Materiales del GLB y cuántos de ellos llevan textura de color.
+    materials: int
+    textured: int
 
 
 def _vector(values: Sequence[float]) -> list[float]:
@@ -182,7 +211,95 @@ def scene_bones(scene: Scene) -> list[Bone]:
     return list(found.values())
 
 
-def _mesh(writer: GlbWriter, part: ScenePart, materials: dict[str, int], attributes: dict[str, int]) -> int | None:
+@functools.lru_cache(maxsize=1)
+def _blue_table() -> bytes:
+    """El azul de una normal unitaria para cada par de rojo y verde (r + 256·g)."""
+    squares = [(value / 127.5 - 1.0) ** 2 for value in range(256)]
+    return bytes(
+        round(127.5 + 127.5 * math.sqrt(max(0.0, 1.0 - red - green))) for green in squares for red in squares
+    )
+
+
+def gltf_normal_map(image: dds.DecodedImage) -> dds.DecodedImage:
+    """Un mapa de normales del juego, con el verde y el azul que espera glTF."""
+    red = image.rgb[0::3]
+    pairs = bytearray(2 * len(red))
+    pairs[0::2] = red
+    pairs[1::2] = image.rgb[1::3]
+    pixels = bytearray(3 * len(red))
+    pixels[0::3] = red
+    pixels[1::3] = image.rgb[1::3].translate(_INVERTED)
+    pixels[2::3] = bytes(map(_blue_table().__getitem__, memoryview(pairs).cast("H")))
+    return replace(image, rgb=bytes(pixels), alpha=None)
+
+
+class _Materials:
+    """Los materiales del GLB: cada uno se crea, con sus texturas, al pedirlo."""
+
+    def __init__(
+        self, writer: GlbWriter, found: SceneTextures | None, max_side: int, cancel: Event | None
+    ) -> None:
+        self._writer = writer
+        self._found = found
+        self._max_side = max_side
+        self._cancel = cancel
+        self._indices: dict[str, int] = {}
+        #: Textura de glTF de cada imagen y uso, y si recorta; ``None`` si no se pudo leer.
+        self._textures: dict[tuple[str, str], tuple[int, bool] | None] = {}
+        self.textured = 0
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def index(self, name: str) -> int:
+        if name not in self._indices:
+            self._indices[name] = self._writer.add("materials", self._describe(name))
+        return self._indices[name]
+
+    def _describe(self, name: str) -> dict:
+        surface: dict[str, object] = {"metallicFactor": 0.0, "roughnessFactor": 0.8}
+        material: dict[str, object] = {"name": name, "pbrMetallicRoughness": surface}
+        look = self._found.materials.get(name.casefold()) if self._found else None
+        if look is None:
+            return material
+        colour = self._texture(look.colour, "cutout" if look.cutout else "colour")
+        if colour is not None:
+            self.textured += 1
+            surface["baseColorTexture"] = {"index": colour[0]}
+            if colour[1]:
+                material["alphaMode"] = "MASK"
+                material["alphaCutoff"] = CUTOUT_THRESHOLD
+        normal = self._texture(look.normal, "normal")
+        if normal is not None:
+            material["normalTexture"] = {"index": normal[0]}
+        if look.two_sided:
+            material["doubleSided"] = True
+        return material
+
+    def _texture(self, name: str | None, use: str) -> tuple[int, bool] | None:
+        if name is None or name not in self._found.files:
+            return None
+        key = (name, use)
+        if key not in self._textures:
+            if self._cancel and self._cancel.is_set():
+                raise CancelledError(t("error.extraction_cancelled"))
+            try:
+                self._textures[key] = self._embed(name, use)
+            except FormatError:
+                self._textures[key] = None
+        return self._textures[key]
+
+    def _embed(self, name: str, use: str) -> tuple[int, bool]:
+        image = dds.decode(self._found.files[name], max_side=self._max_side)
+        if use == "normal":
+            image = gltf_normal_map(image)
+        # Una máscara sin ningún hueco solo haría más grande el archivo.
+        cut = use == "cutout" and image.alpha is not None and min(image.alpha) < 255 * CUTOUT_THRESHOLD
+        png = dds.to_png(image, mode="color" if cut else "opaque", compression=_PNG_COMPRESSION)
+        return self._writer.add_texture(png, name), cut
+
+
+def _mesh(writer: GlbWriter, part: ScenePart, materials: _Materials, attributes: dict[str, int]) -> int | None:
     """Añade la malla de una pieza; ``None`` si no tiene ningún triángulo."""
     submesh = part.submesh
     count = submesh.vertex_count
@@ -205,12 +322,7 @@ def _mesh(writer: GlbWriter, part: ScenePart, materials: dict[str, int], attribu
             ),
         }
         if name is not None:
-            if name not in materials:
-                materials[name] = writer.add(
-                    "materials",
-                    {"name": name, "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 0.8}},
-                )
-            primitive["material"] = materials[name]
+            primitive["material"] = materials.index(name)
         primitives.append(primitive)
     if not primitives:
         return None
@@ -228,8 +340,18 @@ def _mesh(writer: GlbWriter, part: ScenePart, materials: dict[str, int], attribu
     return writer.add("meshes", {"name": part.name, "primitives": primitives})
 
 
-def build_glb(scene: Scene, joints: Sequence[Joint], *, cancel: Event | None = None) -> GlbWriter:
-    """Monta el GLB de una escena con el esqueleto de `build_skeleton`."""
+def build_glb(
+    scene: Scene,
+    joints: Sequence[Joint],
+    textures: SceneTextures | None = None,
+    *,
+    max_side: int = TEXTURE_MAX_SIDE,
+    cancel: Event | None = None,
+) -> tuple[GlbWriter, int, int]:
+    """Monta el GLB de una escena con el esqueleto de `build_skeleton`.
+
+    Devuelve también cuántos materiales tiene y cuántos llevan textura.
+    """
     writer = GlbWriter(f"Darkstractor {__version__}")
     title = PurePosixPath(scene.name).stem
     root = writer.add_node({"name": title})
@@ -251,7 +373,7 @@ def build_glb(scene: Scene, joints: Sequence[Joint], *, cancel: Event | None = N
     placed = _object_nodes(writer, scene, joint_nodes, root)
     skins: list[_Skin] = []
     skinned: list[tuple[dict, _Skin]] = []
-    materials: dict[str, int] = {}
+    materials = _Materials(writer, textures, max_side, cancel)
     busy: set[int] = set(created)
     for part in scene.parts:
         if cancel and cancel.is_set():
@@ -286,7 +408,7 @@ def build_glb(scene: Scene, joints: Sequence[Joint], *, cancel: Event | None = N
     indices_of = {id(skin): _write_skin(writer, skin, joints, joint_nodes, root) for skin in skins}
     for node, skin in skinned:
         node["skin"] = indices_of[id(skin)]
-    return writer
+    return writer, len(materials), materials.textured
 
 
 def _object_nodes(writer: GlbWriter, scene: Scene, joint_nodes: dict[str, int], root: int) -> dict[str, int]:
@@ -364,16 +486,21 @@ def export_glb(
     output: Path,
     *,
     policy: str = "rename",
+    max_side: int = TEXTURE_MAX_SIDE,
     cancel: Event | None = None,
 ) -> GlbResult | None:
-    """Escribe el GLB de un ``.2`` o un ``.o3d``; ``None`` si ya existe y se salta."""
+    """Escribe el GLB de un ``.2`` o un ``.o3d``; ``None`` si ya existe y se salta.
+
+    ``max_side`` es el lado máximo de sus texturas, en píxeles.
+    """
     destination = destination_for(output, str(PurePosixPath(entry.name).with_suffix(".glb")), policy)
     if destination is None:
         return None
     scene = load_scene(entry, cancel=cancel)
     rig = scene_rig(scene, entry, archives, cancel=cancel)
     joints = build_skeleton(scene_bones(scene), rig)
-    writer = build_glb(scene, joints, cancel=cancel)
+    textures = find_textures(scene, entry, list(archives), normals=True, cancel=cancel)
+    writer, materials, textured = build_glb(scene, joints, textures, max_side=max_side, cancel=cancel)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".partial")
     try:
@@ -385,4 +512,4 @@ def export_glb(
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    return GlbResult(destination, scene, rig, len(joints))
+    return GlbResult(destination, scene, rig, len(joints), materials, textured)

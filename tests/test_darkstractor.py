@@ -37,10 +37,10 @@ from darkstractor.locales import en, es, zh_hans
 from darkstractor.formats.bnk import parse_bank_media
 from darkstractor.formats.bod import CLASS_KEY, BodRef, parse_bod, read_bod
 from darkstractor.formats.deathinitive_obp import parse_deathinitive_obp
-from darkstractor.formats.material import diffuse_texture, texture_parameters
+from darkstractor.formats.material import diffuse_texture, is_two_sided, normal_texture, texture_parameters
 from darkstractor.formats.model import looks_like_model, parse_model
 from darkstractor.formats.obj import write_mtl, write_obj
-from darkstractor.export_glb import export_glb
+from darkstractor.export_glb import export_glb, gltf_normal_map
 from darkstractor.formats.object3d import (
     IDENTITY,
     Node,
@@ -62,6 +62,7 @@ from darkstractor.scene import load_scene, scene_from_model
 from darkstractor.textures import (
     TextureOptions,
     TextureSet,
+    find_textures,
     load_textures,
     prepare_texture,
     uses_cutout,
@@ -1685,6 +1686,24 @@ class MaterialTests(unittest.TestCase):
         self.assertIsNone(diffuse_texture({"Parameters": {}}))
         self.assertIsNone(diffuse_texture({}))
 
+    def test_finds_the_normal_map_but_not_the_detail_one(self) -> None:
+        def material(**textures: str) -> dict:
+            parameters = {name: BodObject("TextureParameter", Value=value) for name, value in textures.items()}
+            return parse_bod(make_bod(BodObject("Material", Parameters=BodMap(parameters))))
+
+        self.assertEqual(normal_texture(parse_bod(make_bod(sample_material()))), "base_mask_norm")
+        self.assertEqual(normal_texture(material(NormalMap="old", NormalMap1="first")), "first")
+        self.assertEqual(normal_texture(material(NormalMap="old")), "old")
+        self.assertIsNone(normal_texture(material(NormalDetail="grain")))
+        self.assertIsNone(normal_texture({}))
+
+    def test_two_sides_come_from_the_shader_or_from_the_cull_mode(self) -> None:
+        self.assertTrue(is_two_sided({"ShaderName": "d2_character_2Sided"}))
+        self.assertTrue(is_two_sided({"ShaderName": "d2_character", "CullMode": 0}))
+        self.assertFalse(is_two_sided({"ShaderName": "d2_character", "CullMode": 1}))
+        self.assertFalse(is_two_sided({"ShaderName": "d2_character"}))
+        self.assertFalse(is_two_sided({}))
+
 
 class ObjExportTests(unittest.TestCase):
     def _export(self, model_data: bytes) -> str:
@@ -2285,6 +2304,105 @@ class GlbExportTests(LanguageMixin, unittest.TestCase):
         self.assertEqual(kinds, [5121, 5123])
         self._assert_points(glb_points(glb, "many_01"), [to_gltf(point) for point in SQUARE])
 
+    def _image(self, glb: tuple[dict, bytes], texture: dict) -> tuple[int, int, int, bytes]:
+        """Ancho, alto, tipo de color y filas de la imagen de una textura."""
+        document, binary = glb
+        image = document["images"][document["textures"][texture["index"]]["source"]]
+        self.assertEqual(image["mimeType"], "image/png")
+        view = document["bufferViews"][image["bufferView"]]
+        self.assertNotIn("target", view)
+        return png_contents(binary[view["byteOffset"] : view["byteOffset"] + view["byteLength"]])
+
+    def _textured(self, name: str, materials: dict[str, BodObject], textures: dict[str, bytes], **options: object):
+        """Exporta un cuadrado por material, con esas texturas en su paquete."""
+        model = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material=item) for item in materials])
+        members = [(2, b"square", model)]
+        members += [(5, key.encode(), make_bod(item)) for key, item in materials.items()]
+        members += [(6, key.encode(), item) for key, item in textures.items()]
+        segment = self._segment(name, members)
+        result = export_glb(list_obp_members(segment)[0], [], self._output(f"salida_{name}"), **options)
+        glb = read_glb(result.path.read_bytes())
+        return result, glb, {item["name"]: item for item in glb[0]["materials"]}
+
+    @staticmethod
+    def _material(shader: str, colour: str, normal: str | None = None, **flags: int) -> BodObject:
+        parameters = {"DiffuseMap1": BodObject("TextureParameter", Value=colour)}
+        if normal:
+            parameters["NormalMap1"] = BodObject("TextureParameter", Value=normal)
+        return BodObject("Material", ShaderName=shader, **flags, Parameters=BodMap(parameters))
+
+    def test_materials_carry_their_textures_inside(self) -> None:
+        # Un hueco de media fila en el alfa: en el pelo recorta; en la pared, no.
+        holed = make_dds_file(bc3_block(255, 0, [1] * 8 + [0] * 8, RED565, RED565, [0] * 16), fourcc=b"DXT5")
+        flat = make_dds_file(solid_bc1(0x841F, 1))
+        result, glb, materials = self._textured(
+            "glb_texturas",
+            {
+                "Hair": self._material("d2_character", "Holed", "Flat"),
+                "Wall": self._material("diffspec_norm", "holed", "flat", CullMode=1),
+                "Wing": self._material("d2_character_2sided", "Holed"),
+                "Cloth": self._material("diffspec_norm", "Holed", CullMode=0),
+                "Lost": self._material("diffspec_norm", "nowhere", "nowhere_norm"),
+            },
+            {"Holed": holed, "Flat": flat},
+        )
+        self.assertEqual((result.materials, result.textured), (5, 4))
+        hair, wall, wing, cloth, lost = (materials[name] for name in ("Hair", "Wall", "Wing", "Cloth", "Lost"))
+        self.assertEqual((hair["alphaMode"], hair["alphaCutoff"]), ("MASK", 0.5))
+        self.assertNotIn("alphaMode", wall)
+        self.assertEqual([item.get("doubleSided", False) for item in (hair, wall, wing, cloth, lost)], [False, False, True, True, False])
+        width, height, colour_type, rows = self._image(glb, hair["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertEqual((width, height, colour_type), (4, 4, 6))
+        self.assertEqual((rows[1:5], rows[-4:]), (b"\xff\x00\x00\x00", b"\xff\x00\x00\xff"))
+        _width, _height, colour_type, rows = self._image(glb, wall["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertEqual((colour_type, rows[1:4]), (2, b"\xff\x00\x00"))
+        # Cada imagen va una sola vez por uso: con hueco, opaca y de normales.
+        self.assertEqual(len(glb[0]["images"]), 3)
+        self.assertEqual(hair["normalTexture"], wall["normalTexture"])
+        self.assertEqual(wing["pbrMetallicRoughness"]["baseColorTexture"], hair["pbrMetallicRoughness"]["baseColorTexture"])
+        self.assertNotIn("baseColorTexture", lost["pbrMetallicRoughness"])
+        self.assertNotIn("normalTexture", lost)
+
+    def test_a_mask_without_holes_stays_opaque(self) -> None:
+        full = make_dds_file(bc3_block(255, 255, [0] * 16, RED565, RED565, [0] * 16), fourcc=b"DXT5")
+        _result, glb, materials = self._textured("glb_sin_huecos", {"Skin": self._material("d2_character", "Full")}, {"Full": full})
+        self.assertNotIn("alphaMode", materials["Skin"])
+        self.assertEqual(self._image(glb, materials["Skin"]["pbrMetallicRoughness"]["baseColorTexture"])[2], 2)
+
+    def test_an_unreadable_texture_does_not_stop_the_export(self) -> None:
+        result, glb, materials = self._textured(
+            "glb_textura_rota", {"Skin": self._material("d2_character", "Bad", "Bad")}, {"Bad": b"DDS nada"}
+        )
+        self.assertEqual((result.materials, result.textured), (1, 0))
+        self.assertNotIn("images", glb[0])
+        self.assertNotIn("normalTexture", materials["Skin"])
+
+    def test_large_textures_are_reduced(self) -> None:
+        texture = make_dds_file(solid_bc1(0x07E0, 4) + solid_bc1(RED565, 1), width=8, height=8, mipmaps=2)
+        for side, expected in ((8, 8), (4, 4)):
+            with self.subTest(side=side):
+                _result, glb, materials = self._textured(
+                    f"glb_lado_{side}", {"Skin": self._material("diff", "Big")}, {"Big": texture}, max_side=side
+                )
+                self.assertEqual(self._image(glb, materials["Skin"]["pbrMetallicRoughness"]["baseColorTexture"])[0], expected)
+
+    def test_the_normal_map_points_up_and_recovers_its_blue(self) -> None:
+        def turned(*pixels: tuple[int, int, int]) -> list[tuple[int, ...]]:
+            image = dds.DecodedImage(len(pixels), 1, bytes(value for pixel in pixels for value in pixel), b"\x00" * len(pixels), 0, 1, None)
+            result = gltf_normal_map(image)
+            self.assertIsNone(result.alpha)
+            return [tuple(result.rgb[start : start + 3]) for start in range(0, len(result.rgb), 3)]
+
+        # Liso, con su azul y con el gris de Z2_FlatGray.
+        self.assertEqual(turned((128, 128, 255), (128, 128, 118)), [(128, 127, 255)] * 2)
+        # Hacia abajo en el juego es hacia arriba en glTF, y el rojo no cambia.
+        (red, green, blue), = turned((204, 230, 0))
+        self.assertEqual((red, green), (204, 25))
+        length = math.sqrt(sum((value / 127.5 - 1) ** 2 for value in (red, green, blue)))
+        self.assertAlmostEqual(length, 1.0, places=2)
+        # Lo que no cabe en una normal unitaria se queda sin componente hacia fuera.
+        self.assertEqual(turned((255, 255, 255)), [(255, 0, 128)])
+
     def test_it_follows_the_policy_for_duplicates_and_leaves_no_partial_file(self) -> None:
         segment = self._segment("glb_repetido", [(2, b"wall", make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES)]))])
         entry = list_obp_members(segment)[0]
@@ -2515,6 +2633,25 @@ class TextureLookupTests(LanguageMixin, unittest.TestCase):
         found = load_textures(scene, members[0], archives, TextureOptions(False, 2048))
         self.assertEqual(found.found, 1)
         self.assertEqual(found.by_material["base_maska01"].data[:3], b"\xff\x00\x00")
+
+    def test_the_normal_map_only_comes_when_asked_for(self) -> None:
+        _segment, members = self._package(
+            "texturas_normales",
+            [
+                (2, b"death_head", self._model()),
+                (5, b"Base_MaskA01", make_bod(sample_material())),
+                (6, b"Base_Mask_Diff", make_dds_file(solid_bc1(RED565, 1))),
+                (6, b"base_mask_norm", make_dds_file(solid_bc1(0x841F, 1))),
+            ],
+        )
+        scene = load_scene(members[0])
+        found = find_textures(scene, members[0], [])
+        self.assertEqual(sorted(found.files), ["base_mask_diff"])
+        self.assertIsNone(found.materials["base_maska01"].normal)
+        found = find_textures(scene, members[0], [], normals=True)
+        self.assertEqual(sorted(found.files), ["base_mask_diff", "base_mask_norm"])
+        look = found.materials["base_maska01"]
+        self.assertEqual((look.colour, look.normal, look.cutout, look.two_sided), ("base_mask_diff", "base_mask_norm", True, False))
 
 
 class CliColumnsTests(LanguageMixin, unittest.TestCase):

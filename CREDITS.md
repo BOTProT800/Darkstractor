@@ -131,11 +131,11 @@ allows it.
 - **Added:** 2026-12-29
 - **Where it is used:** nowhere in the tree; it checked the output of
   [darkstractor/export_glb.py](darkstractor/export_glb.py).
-- **Use:** run by hand to import exported GLB files and compare every vertex, at rest and in a
-  pose, with where the game's own data puts it.
+- **Use:** run by hand to import exported GLB files, compare every vertex, at rest and in a pose,
+  with where the game's own data puts it, and render their textures under a light.
 - **Modified?:** No.
-- **What it gave us:** the proof that the axes, the winding and the skeletons of the GLB export are
-  right in a program other people use.
+- **What it gave us:** the proof that the axes, the winding, the skeletons and the relief of the
+  normal maps of the GLB export are right in a program other people use.
 
 ### PyInstaller
 
@@ -340,8 +340,10 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   validate the header.
 - **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), and since
   2026-11-27 also [darkstractor/textures.py](darkstractor/textures.py), which reuses its header
-  reader and mipmap selection to hand DXT levels to OpenGL as they are stored. The previous,
-  header-only version is `git show b132e3e:darkstractor/formats/dds.py`.
+  reader and mipmap selection to hand DXT levels to OpenGL as they are stored. Since 2026-12-29
+  [darkstractor/export_glb.py](darkstractor/export_glb.py) decodes with it the textures it puts
+  inside a GLB. The previous, header-only version is
+  `git show b132e3e:darkstractor/formats/dds.py`.
 - **Use:** original implementation based on a publicly documented format.
 - **Modified?:** Not applicable — nothing external was taken to modify.
 - **What it gave us:** the 128-byte header layout (the `DDS ` magic, dimensions, mipmap count,
@@ -364,7 +366,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Verified in:** nothing verifiable in the repo — only the specification was read.
 - **Redistribution:** **No — only consulted.**
 - **Added:** 2026-11-09
-- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), in `to_png`.
+- **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), in `to_png`,
+  which since 2026-12-29 also writes the textures that
+  [darkstractor/export_glb.py](darkstractor/export_glb.py) puts inside a GLB.
 - **Use:** consulted as a reference.
 - **Modified?:** Not applicable.
 - **What it gave us:** how to write the minimal PNG that Tk can load from memory: the signature,
@@ -419,8 +423,11 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **What it gave us:** the GLB container (header, JSON and binary chunks and their padding), the
   accessors and buffer views, the axes (+Y up, the front facing +Z), the counter-clockwise
   winding, and the rules for skins: inverse bind matrices with an exact last row, joints under a
-  common root, and a skinned mesh whose own node transform is ignored. How the game's axes, bones
-  and weights map onto it was measured on the installed game.
+  common root, and a skinned mesh whose own node transform is ignored. For the materials: PNG
+  images inside the binary chunk, textures that repeat when they name no sampler, `MASK` with its
+  cutoff, `doubleSided`, and normal maps with +X right, +Y up and no use for an alpha channel.
+  How the game's axes, bones, weights, normal maps and materials map onto it was measured on the
+  installed game.
 
 ### Darksiders para Blender (`darksiders_blender_addon`)
 
