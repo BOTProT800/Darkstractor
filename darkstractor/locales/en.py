@@ -184,6 +184,8 @@ MESSAGES: dict[str, str] = {
     "log.model_exported": "Model {name}: {submeshes} submeshes, {vertices:,} vertices, {triangles:,} triangles",
     "log.model_unreadable": "The model {name} was not converted to OBJ: {error}",
     "log.materials_unreadable": "The materials of the package could not be read: {error}",
+    "log.texture_exported": "Texture {name}: {width}x{height}",
+    "log.texture_unreadable": "The texture {name} was not converted to PNG: {error}",
     "log.glb_exporting": "Exporting {name} to GLB",
     "log.glb_rigged": (
         "GLB {name}: skeleton of {rig} ({joints} nodes), {textured} of {materials} materials with "
@@ -336,6 +338,7 @@ MESSAGES: dict[str, str] = {
     "cli.filter_help": "text contained in the path",
     "cli.inner_filter_help": "extract only the internal members that contain this text",
     "cli.raw_help": "do not decompress the OBP segments",
+    "cli.png_help": "also save each extracted DDS texture as PNG, next to it (about a second per million pixels)",
     "cli.skip_space_help": "extract without checking the free space (the reserve is pessimistic)",
     "cli.glb_help": "export models and objects to GLB, with their skeleton, textures and animations",
     "cli.glb_filter_help": "text contained in the package path",

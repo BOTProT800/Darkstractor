@@ -12,6 +12,7 @@ from threading import Event
 from typing import Callable, Iterable
 
 from .errors import CancelledError, DarkstractorError, FormatError
+from .formats import dds
 from .formats.bnk import parse_bank_media
 from .formats.bod import parse_bod
 from .formats.deathinitive_obp import (
@@ -75,6 +76,16 @@ ANIMATION_TYPE = 8
 #: Medido sobre los 7 622 modelos de media/, el texto ocupa de media 1,5 veces
 #: lo que el binario, y más en las mallas estáticas con muchos triángulos.
 OBJ_SIZE_FACTOR = 3
+
+#: Lo que se reserva para los PNG por cada byte de un `.dds`, o de un paquete
+#: que se extrae entero. Medido con 360 texturas del juego, en conjunto ocupan
+#: casi lo mismo que los DDS, y el peor, 1,96 veces lo que el suyo. En los
+#: paquetes sale más o menos un byte de PNG por cada uno de los que ocupan.
+PNG_SIZE_FACTOR = 2
+
+#: Compresión de los PNG. Con 1 se ahorraría un minuto de cada catorce, porque
+#: lo que tarda es decodificar, y ocuparían una quinta parte más.
+PNG_COMPRESSION = 6
 
 
 #: Tope para cargar un recurso en memoria. La textura más grande del juego no
@@ -794,6 +805,19 @@ def _write_text(destination: Path, writer: Callable[[object], None]) -> None:
         raise
 
 
+def _write_bytes(destination: Path, data: bytes) -> None:
+    temporary = destination.with_name(destination.name + ".partial")
+    try:
+        with temporary.open("wb") as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _export_models(
     archive: DeathinitiveObp,
     source: Path,
@@ -866,6 +890,38 @@ def _export_models(
                 triangles=model.triangle_count,
             )
         )
+    return produced
+
+
+def _export_textures(
+    extracted: Iterable[Path], *, policy: str, cancel: Event | None, log: Log
+) -> list[Path]:
+    """Escribe un `.png` junto a cada `.dds` recién extraído, que se conserva.
+
+    Mira los archivos y no los miembros del paquete, así que vale igual para
+    los que salen de un flujo suelto. La imagen va entera, con todas las caras
+    si es un cubemap, y con los píxeles como están: a los mapas de normales no
+    se les cambia el convenio, como sí hace el GLB. Un PNG que ya estuviera solo se pisa si se pidió sobrescribir:
+    puede ser el de una extracción anterior, retocado y ya sin su DDS.
+    """
+    produced: list[Path] = []
+    for path in dict.fromkeys(extracted):
+        if path.suffix.casefold() != ".dds":
+            continue
+        if cancel and cancel.is_set():
+            raise CancelledError(t("error.extraction_cancelled"))
+        destination = path.with_suffix(".png")
+        if policy != "overwrite" and destination.exists():
+            log(t("log.skipped_exists", name=destination.name))
+            continue
+        try:
+            image = dds.decode_whole(path.read_bytes())
+        except FormatError as error:
+            log(t("log.texture_unreadable", name=path.name, error=error))
+            continue
+        _write_bytes(destination, dds.to_png(image, compression=PNG_COMPRESSION))
+        produced.append(destination)
+        log(t("log.texture_exported", name=destination.name, width=image.width, height=image.height))
     return produced
 
 
@@ -994,11 +1050,17 @@ def extract_entries(
     output: Path,
     *,
     auto_unpack: bool = True,
+    png: bool = False,
     policy: str = "rename",
     cancel: Event | None = None,
     progress: Progress | None = None,
     log: Log | None = None,
 ) -> list[Path]:
+    """Extrae las entradas y devuelve los archivos escritos.
+
+    Con ``png``, cada `.dds` que salga lleva al lado su `.png`, venga de donde
+    venga. Se convierten al acabar cada paquete, no todos al final.
+    """
     log = log or (lambda _message: None)
     output.mkdir(parents=True, exist_ok=True)
     entries = list(entries)
@@ -1020,24 +1082,18 @@ def extract_entries(
                 and candidate.source == key[0]
                 and int(candidate.metadata["obp_base"]) == key[1]
             ]
-            results.extend(
-                _extract_obp_member_entries(
-                    group, output, policy=policy, cancel=cancel, progress=progress, log=log
-                )
+            written = _extract_obp_member_entries(
+                group, output, policy=policy, cancel=cancel, progress=progress, log=log
             )
         elif entry.kind == "upak-segment":
             log(t("log.processing", name=entry.name))
-            results.extend(
-                _extract_upak_segment(
-                    entry, output, auto_unpack=auto_unpack, policy=policy,
-                    cancel=cancel, progress=progress, log=log
-                )
+            written = _extract_upak_segment(
+                entry, output, auto_unpack=auto_unpack, policy=policy,
+                cancel=cancel, progress=progress, log=log
             )
         elif entry.kind == "zlib-all":
             log(t("log.processing", name=entry.name))
-            results.extend(
-                recover_all_zlib(entry, output, policy=policy, cancel=cancel, progress=progress, log=log)
-            )
+            written = recover_all_zlib(entry, output, policy=policy, cancel=cancel, progress=progress, log=log)
         else:
             log(t("log.processing", name=entry.name))
             destination = destination_for(output, entry.name, policy)
@@ -1045,8 +1101,11 @@ def extract_entries(
                 log(t("log.skipped_exists", name=entry.name))
                 continue
             _copy_range(entry, destination, cancel=cancel, progress=progress)
-            results.append(destination)
+            written = [destination]
             log(t("log.extracted", name=entry.name))
+        results.extend(written)
+        if png:
+            results.extend(_export_textures(written, policy=policy, cancel=cancel, log=log))
     return results
 
 
@@ -1075,7 +1134,7 @@ def estimate_source_bytes(entries: Iterable[Entry]) -> int:
     return total
 
 
-def estimate_output_bytes(entries: Iterable[Entry], *, auto_unpack: bool) -> int:
+def estimate_output_bytes(entries: Iterable[Entry], *, auto_unpack: bool, png: bool = False) -> int:
     """Reserva de disco para el resultado, con margen para lo que se expande."""
     entries = list(entries)
     total = sum(entry.size for entry in entries)
@@ -1085,6 +1144,10 @@ def estimate_output_bytes(entries: Iterable[Entry], *, auto_unpack: bool) -> int
         total *= 3
     # Cada `.2` sale además como `.obj`, que es texto y ocupa más.
     total += OBJ_SIZE_FACTOR * sum(entry.size for entry in entries if entry.kind == "obp-model")
+    if png:
+        # Sin separar los recursos, un paquete sale como `.obp` y no hay DDS.
+        sources = ("obp-dds", "zlib-all", "upak-segment") if auto_unpack else ("obp-dds", "zlib-all")
+        total += PNG_SIZE_FACTOR * sum(entry.size for entry in entries if entry.kind in sources)
     return total
 
 

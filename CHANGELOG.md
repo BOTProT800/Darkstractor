@@ -11,6 +11,24 @@ of the tree at commit `839467e`.
 
 ## [Unreleased]
 
+### Added
+
+- `extract --png` also saves each extracted DDS texture as PNG, next to it and with its name,
+  including the suffix it gets when a duplicate is renamed. The `.dds` is always kept, and the
+  `.mtl` files still point to it. Without the option, the extraction writes the same files as
+  before.
+- The PNG has the full resolution, without the limits of the preview, the alpha channel when the
+  texture has one, and the pixels as they are stored: normal maps are not turned, unlike in a GLB.
+- Cubemaps come out with their six faces in a row, from left to right: +X, −X, +Y, −Y, +Z, −Z. The
+  game has 1 155 of them. Its 18 volume textures, which are colour tables, come out the same way,
+  with their 32 slices.
+- A texture that cannot be converted is reported in the log and does not stop the rest. A PNG that
+  was already there is only replaced with `--overwrite`.
+- The free-space check counts the PNG files. Together they take about as much as the DDS files, and
+  the largest measured took twice as much as its own. The textures are decoded in Python, so it
+  takes its time: just under a second for one of 1024 px, three for one of 2048 px, and about two
+  and a half hours for the 15 254 textures of the game.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
