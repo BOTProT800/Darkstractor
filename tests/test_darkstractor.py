@@ -98,6 +98,8 @@ from darkstractor.formats.zlib_stream import (
 from darkstractor.models import Archive, Entry
 from darkstractor.settings import load_settings, parse_scale, resolve_collision, save_settings
 from darkstractor.service import (
+    CONVERT_WORK,
+    ExtractionProgress,
     destination_for,
     estimate_output_bytes,
     estimate_source_bytes,
@@ -671,6 +673,12 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(load_settings(self.config), {"glb_scale": 0.03, "glb_texture_side": 512})
         self.config.write_text('{"glb_scale": "x", "glb_texture_side": 777}', encoding="utf-8")
         self.assertEqual(load_settings(self.config), {"glb_scale": 1.0, "glb_texture_side": 2048})
+
+    def test_the_png_option_survives_saving_and_loading(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                save_settings({"png": value}, self.config)
+                self.assertEqual(load_settings(self.config), {"png": value})
 
     def test_a_missing_file_is_not_an_error(self) -> None:
         self.assertEqual(load_settings(SCRATCH / "no_existe.json"), {})
@@ -2115,6 +2123,77 @@ class TextureExtractionTests(LanguageMixin, unittest.TestCase):
         with mock.patch("darkstractor.service.os.replace", full_disk), self.assertRaises(OSError):
             extract_entries(members, output, png=True)
         self.assertEqual(sorted(self._files(output)), ["png_disco/a.dds"])
+
+    def test_each_texture_is_announced_before_converting_it(self) -> None:
+        big = make_dds_file(solid_bc1(RED565, 2 * len(self.OPAQUE) // 8 - 16))
+        self.assertEqual(len(big), 2 * len(self.OPAQUE))
+        entry = self._source("png_avance", make_obp([(6, b"a", self.OPAQUE), (6, b"b", big), (8, b"c", b"clip")]))
+        other = self._source("png_avance_sin", make_obp([(8, b"d", b"clip")]))
+        output = self._output("png_avance")
+        steps: list[tuple] = []
+        extract_entries([entry, other], output, png=True, converting=lambda *step: steps.append(step))
+        # Cuenta lo que ocupan, no cuántas van: la primera es un tercio.
+        self.assertEqual(
+            steps, [("a.dds", 1, 2, 0.0), ("b.dds", 2, 2, 1 / 3), (None, 2, 2, 1.0), (None, 0, 0, 1.0)]
+        )
+        steps.clear()
+        extract_entries([entry], output, converting=lambda *step: steps.append(step))
+        self.assertEqual(steps, [])
+
+    def _bar_steps(self, entries: list[Entry], output: Path) -> tuple[ExtractionProgress, list[int], list[int]]:
+        """Extrae con PNG y devuelve por dónde va la barra, y dónde estaba al empezar cada textura."""
+        tracker = ExtractionProgress(entries, auto_unpack=True, png=True)
+        seen, converting = [0], []
+
+        def read(count: int) -> None:
+            tracker.on_read(count)
+            seen.append(tracker.done)
+
+        def convert(*step) -> None:
+            tracker.on_converting(*step)
+            seen.append(tracker.done)
+            self.assertEqual(tracker.texture, None if step[0] is None else step[:3])
+            if step[0] is not None:
+                converting.append(tracker.done)
+
+        extract_entries(entries, output, png=True, progress=read, converting=convert)
+        return tracker, seen, converting
+
+    def test_the_bar_is_not_full_until_the_last_texture_is_converted(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                entries = [
+                    member
+                    for name in ("uno", "dos")
+                    for member in self._package(f"png_barra_{name}_{variant}", {"a": self.OPAQUE, "b": self.CLEAR}, variant)
+                ]
+                tracker, seen, converting = self._bar_steps(entries, self._output("png_barra"))
+                self.assertEqual(tracker.source, estimate_source_bytes(entries))
+                self.assertEqual(tracker.total, tracker.source * (1 + CONVERT_WORK))
+                self.assertEqual(seen, sorted(seen))
+                self.assertEqual(len(converting), 4)
+                self.assertLess(converting[-1], 0.9 * tracker.total)
+                # Los tamaños de chunk cuentan su cabecera, que no se lee.
+                self.assertLessEqual(tracker.done, tracker.total)
+                self.assertGreater(tracker.done, 0.9 * tracker.total)
+
+    def test_the_bar_only_keeps_room_for_textures_that_may_come(self) -> None:
+        segment = self._source("png_hueco", make_obp([(6, b"a", self.OPAQUE), (8, b"b", b"clip")]))
+        texture, clip = list_obp_members(segment)
+        streams = replace(segment, kind="zlib-all")
+        for entries, auto_unpack, png, room in (
+            ([texture, clip], True, True, True),
+            ([texture], False, True, True),
+            ([segment], True, True, True),
+            ([segment], False, True, False),
+            ([clip], True, True, False),
+            ([streams], True, True, False),
+            ([segment], True, False, False),
+        ):
+            with self.subTest(kinds=[entry.kind for entry in entries], auto_unpack=auto_unpack, png=png):
+                tracker = ExtractionProgress(entries, auto_unpack=auto_unpack, png=png)
+                self.assertEqual(tracker.total > tracker.source, room)
+                self.assertEqual(tracker.source, estimate_source_bytes(entries))
 
     def test_the_space_reserve_counts_the_png(self) -> None:
         segment = self._source("png_reserva", make_obp([(6, b"a", self.OPAQUE), (8, b"b", bytes(500))]))
@@ -4065,6 +4144,94 @@ class ExportWindowTests(WindowMixin, LanguageMixin, unittest.TestCase):
             release.set()
             self._wait()
         self.assertEqual(self.app.status_var.get(), "Export cancelled")
+
+    def _textures(self, name: str) -> None:
+        """Abre un paquete con dos texturas y las elige."""
+        texture = make_dds_file(solid_bc1(RED565, 1))
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp([(6, b"first", texture), (6, b"second", texture)]))
+        segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+        self._open(Archive("media.upak", source, "upak", [segment], note="note.manifest"))
+        self.app.entry_tree.selection_set(self.app.entry_tree.get_children())
+
+    def _extracted(self) -> list[str]:
+        return sorted(path.name for path in self.output.rglob("*") if path.is_file())
+
+    def test_the_png_box_saves_them_and_is_remembered(self) -> None:
+        self._textures("png_ventana")
+        self.assertFalse(self.app.png_var.get())
+        self.app.extract_selected()
+        self._wait()
+        self.assertEqual(self._extracted(), ["first.dds", "second.dds"])
+        shutil.rmtree(self.output)
+        self.app.png_check.invoke()
+        with mock.patch("darkstractor.gui.estimate_output_bytes", return_value=0) as reserve:
+            self.app.extract_selected()
+            self._wait()
+        self.assertTrue(reserve.call_args.kwargs["png"])
+        self.assertEqual(self._extracted(), ["first.dds", "first.png", "second.dds", "second.png"])
+        self.assertEqual(self.app.status_var.get(), "Extraction complete")
+        self.assertIn("Files written: 4", self.messagebox.showinfo.call_args.args[1])
+        self.assertIn("Texture second.png: 4x4", self.app.log_window.get("1.0", "end"))
+        with mock.patch.object(self.app, "destroy"):
+            self.app._on_close()
+        self.assertIs(load_settings(self.appdata / "Darkstractor" / "config.json")["png"], True)
+
+    def test_the_conversion_shows_its_progress_and_can_be_cancelled(self) -> None:
+        self._textures("png_ventana_avance")
+        self.app.png_check.invoke()
+        started, release = threading.Semaphore(0), threading.Semaphore(0)
+        decode = dds.decode_whole
+
+        def slow(data: bytes):
+            started.release()
+            release.acquire(timeout=10)
+            return decode(data)
+
+        # Por si algo falla antes: que el hilo no se quede esperando.
+        self.addCleanup(release.release, 2)
+        with mock.patch("darkstractor.service.dds.decode_whole", side_effect=slow):
+            self.app.extract_selected()
+            for percent, name in (("20.0", "first.dds  (1 of 2)"), ("60.0", "second.dds  (2 of 2)")):
+                self.assertTrue(started.acquire(timeout=10))
+                self.app._refresh_progress()
+                self.assertEqual(self.app.status_var.get(), f"{percent}%  •  Converting to PNG: {name}")
+                share = float(self.app.progress.cget("value")) / float(self.app.progress.cget("maximum"))
+                self.assertAlmostEqual(100 * share, float(percent), places=1)
+                if percent == "20.0":
+                    release.release()
+            release.release()
+            self._wait()
+            self.assertEqual(self.app.status_var.get(), "Extraction complete")
+            # Otra vez, y se cancela con la primera a medias: esa se acaba.
+            shutil.rmtree(self.output)
+            self.app.extract_selected()
+            self.assertTrue(started.acquire(timeout=10))
+            self.app._refresh_progress()
+            self.app.cancel()
+            self.app._refresh_progress()
+            self.assertEqual(self.app.status_var.get(), "Cancelling once the current texture is done…")
+            release.release()
+            self._wait()
+        self.assertEqual(self.app.status_var.get(), "Extraction cancelled")
+        self.assertEqual(self._extracted(), ["first.dds", "first.png", "second.dds"])
+
+    def test_the_options_fit_in_the_narrowest_window(self) -> None:
+        self.app.geometry("940x620")
+        for code in SUPPORTED_LANGUAGES:
+            set_language(code)
+            self.app._apply_language()
+            self.app.update()
+            self.assertEqual(self.app.winfo_width(), 940)
+            for name in (
+                "auto_unpack_check", "png_check", "if_exists_label", "collision_box",
+                "cancel_button", "extract_all_button", "extract_selected_button",
+            ):
+                with self.subTest(language=code, widget=name):
+                    widget = getattr(self.app, name)
+                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                    self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
 
     def test_the_filter_still_fits_in_the_narrowest_window(self) -> None:
         self.app.geometry("940x620")

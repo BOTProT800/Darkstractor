@@ -26,6 +26,8 @@ out into the output folder you pick, and the game files are left exactly as they
 - Copies `.bik` videos, subtitles and auxiliary files.
 - Previews DDS textures inside the interface, without extracting them: DXT1, DXT3, DXT5, BC4,
   BC5 and the uncompressed layouts, with colour, opaque and alpha-only views.
+- Saves the extracted DDS textures as PNG too, when asked to: at full resolution, with their alpha
+  channel, and with every face of a cubemap.
 - Understands the `.2` model geometry — submeshes, materials, bone palettes and vertex streams —
   and the BOD property trees of `.o3d` objects and `.bmat` materials. Every model under `media/`
   is read; the `.2` files under `maps/` use other variants and are not.
@@ -104,6 +106,12 @@ C:\Program Files (x86)\Steam\steamapps\common\Darksiders II Deathinitive Edition
 The **Split internal resources** option extracts each member under its own name. Turning it off
 keeps the secondary segments as `.obp`.
 
+The **Also save DDS textures as PNG** option leaves a `.png` next to each extracted `.dds`, which is
+kept. It starts off, and it is remembered. The textures of each package are converted after reading
+it: the bar keeps room for them, and the line below says which one it is on. It takes a while, about
+a second per million pixels, so it is best used on what you need and not on the whole game.
+**Cancel** stops once the current texture is done.
+
 The interface starts in English. The **Language** selector in the top-right corner switches it
 to Spanish or Simplified Chinese (简体中文) at once, without restarting, and the choice is
 remembered. On the command line, `--lang en`, `--lang es` or `--lang zh-Hans` goes before the
@@ -135,6 +143,12 @@ Extract only one specific internal resource:
 
 ```powershell
 python -m darkstractor extract --output .\extraccion --archive media.upak --filter ui_buttons_pc --inner-filter button_caps.dds
+```
+
+Extract a package and save its textures as PNG too:
+
+```powershell
+python -m darkstractor extract --output .\extraction --archive media.upak --filter media/characters/death. --png
 ```
 
 Export the models and objects of a package to GLB, or only those whose name contains a text:
@@ -179,7 +193,8 @@ python -m darkstractor --lang zh-Hans --help
 - `media.upak`, `maps.upak` → named internal resources; the whole `.bod` when the variant has no
   table, or the raw `.obp`.
 - Type 1 → `.o3d`; type 2 → native `.2` model plus `<name>.obj` and `<name>.mtl` next to it;
-  type 4 → collision data (sometimes a Havok tagfile); type 5 → `.bmat`; type 6 → `.dds`.
+  type 4 → collision data (sometimes a Havok tagfile); type 5 → `.bmat`; type 6 → `.dds`, plus
+  `<name>.png` next to it if you ask for it.
 - Type 8 → `.anm`; type 9 → `.bnk`; type 12 → `.gfx`; types 11/15/20 → `.smf`, `.sam` and `.loc`.
 - `anim_streams.upak` → numbered zlib streams; the extension identifiable from the header is
   preserved.
@@ -256,10 +271,22 @@ out.
   the texture lives in the same package as the model and that package was extracted too;
   otherwise extract the texture by name. The `.2` files under `maps/` are not converted, neither
   to OBJ nor to GLB.
+- Saving the textures as PNG takes its time, because they are decoded in Python: just under a second
+  for one of 1024 px, three for one of 2048 px, about fifteen for one of 4096 px, and about two and
+  a half hours for the 15 254 of the game. Together the PNG files take about as much space as the
+  DDS files.
+- The PNG has the pixels as they are stored. Normal maps keep the Direct3D convention of the game,
+  with the green channel pointing down, unlike in a GLB. A cubemap comes out as a single image with
+  its six faces in a row, +X, −X, +Y, −Y, +Z and −Z from left to right, and a colour table, with its
+  32 slices in a row. In 88 textures, nearly all of them maps and notices of the interface, there
+  are transparent areas that their header does not declare: they come out black, as in the preview.
+- A PNG that is already there is only replaced when existing files are overwritten; otherwise it is
+  left as it is, and the log says so. The `.mtl` files point to the `.dds`, not to the PNG.
 - `.wem` files stay in the original Wwise format. To interpret them by event or to play dynamic
   music, wwiser and vgmstream are recommended.
 - The preview draws DDS textures only, and never above 2048 px on a side: larger textures (the
-  game goes up to 4096 px) are shown reduced, though they are extracted whole. It does not read
+  game goes up to 4096 px) are shown reduced, though they are extracted whole. Of a cubemap or a
+  colour table it only shows the first face or slice. It does not read
   the DX10 variant (BC6H, BC7), which none of the game's textures uses. Lightmaps, normal maps
   and masks are shown as stored, so many of them do not look like pictures.
 - The Simplified Chinese translation is a draft that no native speaker has reviewed yet.

@@ -37,6 +37,10 @@ from .models import Archive, Entry
 #: total se puede calcular de antemano con `estimate_source_bytes`.
 Progress = Callable[[int], None]
 Log = Callable[[str], None]
+#: Recibe el nombre de la textura que se empieza a convertir, su número, cuántas
+#: hay en el paquete y qué parte de ellas está ya hecha, de 0 a 1. Al acabar con
+#: el paquete, aunque no tuviera texturas, se llama sin nombre y con un 1.
+Converting = Callable[[str | None, int, int, float], None]
 
 INVALID_WINDOWS = re.compile(r'[<>:"|?*\x00-\x1f]')
 RESERVED_WINDOWS = {
@@ -86,6 +90,11 @@ PNG_SIZE_FACTOR = 2
 #: Compresión de los PNG. Con 1 se ahorraría un minuto de cada catorce, porque
 #: lo que tarda es decodificar, y ocuparían una quinta parte más.
 PNG_COMPRESSION = 6
+
+#: Lo que pesa en la barra convertir las texturas de un paquete, frente a leerlo
+#: y escribirlo. Cambia mucho de un paquete a otro: en los que se midieron tardó
+#: entre 1 y 50 veces más, y en el conjunto, unas cuatro.
+CONVERT_WORK = 4
 
 
 #: Tope para cargar un recurso en memoria. La textura más grande del juego no
@@ -894,7 +903,12 @@ def _export_models(
 
 
 def _export_textures(
-    extracted: Iterable[Path], *, policy: str, cancel: Event | None, log: Log
+    extracted: Iterable[Path],
+    *,
+    policy: str,
+    cancel: Event | None,
+    converting: Converting | None,
+    log: Log,
 ) -> list[Path]:
     """Escribe un `.png` junto a cada `.dds` recién extraído, que se conserva.
 
@@ -904,12 +918,18 @@ def _export_textures(
     se les cambia el convenio, como sí hace el GLB. Un PNG que ya estuviera solo se pisa si se pidió sobrescribir:
     puede ser el de una extracción anterior, retocado y ya sin su DDS.
     """
+    textures = [path for path in dict.fromkeys(extracted) if path.suffix.casefold() == ".dds"]
+    # El avance va por tamaño: una textura de 4096 tarda mil veces más que un icono.
+    sizes = [path.stat().st_size for path in textures]
+    total = sum(sizes) or 1
+    done = 0
     produced: list[Path] = []
-    for path in dict.fromkeys(extracted):
-        if path.suffix.casefold() != ".dds":
-            continue
+    for number, (path, size) in enumerate(zip(textures, sizes), 1):
         if cancel and cancel.is_set():
             raise CancelledError(t("error.extraction_cancelled"))
+        if converting:
+            converting(path.name, number, len(textures), done / total)
+        done += size
         destination = path.with_suffix(".png")
         if policy != "overwrite" and destination.exists():
             log(t("log.skipped_exists", name=destination.name))
@@ -922,6 +942,8 @@ def _export_textures(
         _write_bytes(destination, dds.to_png(image, compression=PNG_COMPRESSION))
         produced.append(destination)
         log(t("log.texture_exported", name=destination.name, width=image.width, height=image.height))
+    if converting:
+        converting(None, len(textures), len(textures), 1.0)
     return produced
 
 
@@ -1054,12 +1076,14 @@ def extract_entries(
     policy: str = "rename",
     cancel: Event | None = None,
     progress: Progress | None = None,
+    converting: Converting | None = None,
     log: Log | None = None,
 ) -> list[Path]:
     """Extrae las entradas y devuelve los archivos escritos.
 
     Con ``png``, cada `.dds` que salga lleva al lado su `.png`, venga de donde
-    venga. Se convierten al acabar cada paquete, no todos al final.
+    venga. Se convierten al acabar cada paquete, no todos al final, y de cada
+    textura avisa ``converting``: ``progress`` solo cuenta lo que se lee.
     """
     log = log or (lambda _message: None)
     output.mkdir(parents=True, exist_ok=True)
@@ -1105,7 +1129,9 @@ def extract_entries(
             log(t("log.extracted", name=entry.name))
         results.extend(written)
         if png:
-            results.extend(_export_textures(written, policy=policy, cancel=cancel, log=log))
+            results.extend(
+                _export_textures(written, policy=policy, cancel=cancel, converting=converting, log=log)
+            )
     return results
 
 
@@ -1132,6 +1158,44 @@ def estimate_source_bytes(entries: Iterable[Entry]) -> int:
         whole_segments.add(key)
         total += int(entry.metadata["compressed_size"])
     return total
+
+
+class ExtractionProgress:
+    """Reparte la barra entre leer los paquetes y convertir sus texturas.
+
+    Las texturas de un paquete se convierten después de leerlo, y eso tarda
+    bastante más. Contando solo lo leído, la barra se quedaría parada, y al
+    100 % en el último. Aquí cada paquete ocupa lo que se leyó de él más
+    `CONVERT_WORK` veces eso, que se llena según avanza la conversión.
+    """
+
+    def __init__(self, entries: Iterable[Entry], *, auto_unpack: bool, png: bool) -> None:
+        entries = list(entries)
+        # Sin texturas a la vista no se guarda sitio para convertirlas: la barra
+        # de un vídeo daría un salto al final. Los flujos de animación del juego
+        # tampoco las traen.
+        kinds = {"obp-dds", "upak-segment"} if auto_unpack else {"obp-dds"}
+        self._convert_work = CONVERT_WORK if png and any(entry.kind in kinds for entry in entries) else 0
+        self.source = estimate_source_bytes(entries)
+        self.total = self.source * (1 + self._convert_work)
+        self.done = 0
+        self.read = 0
+        #: Textura en curso: nombre, número y cuántas hay en su paquete.
+        self.texture: tuple[str, int, int] | None = None
+        #: Lo leído hasta el paquete anterior.
+        self._finished = 0
+
+    def on_read(self, count: int) -> None:
+        self.read += count
+        self.done += count
+
+    def on_converting(self, name: str | None, number: int, count: int, fraction: float) -> None:
+        package = self.read - self._finished
+        self.done = self._finished * (1 + self._convert_work) + package
+        self.done += round(package * self._convert_work * fraction)
+        self.texture = None if name is None else (name, number, count)
+        if name is None:
+            self._finished = self.read
 
 
 def estimate_output_bytes(entries: Iterable[Entry], *, auto_unpack: bool, png: bool = False) -> int:
