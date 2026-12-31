@@ -34,9 +34,9 @@ from .scene import Scene, load_scene
 from .textures import TextureSet, load_textures
 from .settings import COLLISION_POLICIES, load_settings, resolve_collision, save_settings
 from .service import (
+    ExtractionProgress,
     ensure_free_space,
     estimate_output_bytes,
-    estimate_source_bytes,
     extract_entries,
     human_size,
     kind_label,
@@ -80,7 +80,7 @@ class DarkstractorApp(tk.Tk):
         self.progress_done = 0
         self.progress_total = 0
         #: Texto del progreso según lo que lleve hecho: clave y parámetros.
-        self.progress_text: Callable[[int], tuple[str, dict[str, object]]] = self._bytes_progress
+        self.progress_text: Callable[[int], tuple[str, dict[str, object]]] | None = None
         #: Lo que dice el estado si se cancela la tarea en curso.
         self.cancelled_key = "status.cancelled"
         self.archives: list[Archive] = []
@@ -110,6 +110,7 @@ class DarkstractorApp(tk.Tk):
         self.output_var = tk.StringVar(value=str(saved.get("output") or Path.cwd() / "extraccion"))
         self.filter_var = tk.StringVar()
         self.auto_unpack_var = tk.BooleanVar(value=bool(saved.get("auto_unpack", True)))
+        self.png_var = tk.BooleanVar(value=bool(saved.get("png", False)))
         #: La aplicación trabaja con la política; `collision_var` solo guarda la
         #: etiqueta que se ve, que cambia con el idioma.
         self.collision_policy = resolve_collision(saved.get("collision"))
@@ -300,8 +301,14 @@ class DarkstractorApp(tk.Tk):
 
         options = ttk.Frame(self, padding=(22, 12, 22, 8))
         options.grid(row=3, column=0, sticky="ew")
-        self.auto_unpack_check = ttk.Checkbutton(options, variable=self.auto_unpack_var)
-        self.auto_unpack_check.pack(side="left")
+        # Las dos casillas van una encima de otra: en el ancho mínimo no caben
+        # seguidas, y así la fila apenas crece, porque los botones ya son altos.
+        checks = ttk.Frame(options)
+        checks.pack(side="left")
+        self.auto_unpack_check = ttk.Checkbutton(checks, variable=self.auto_unpack_var)
+        self.auto_unpack_check.pack(anchor="w")
+        self.png_check = ttk.Checkbutton(checks, variable=self.png_var)
+        self.png_check.pack(anchor="w")
         self.if_exists_label = ttk.Label(options)
         self.if_exists_label.pack(side="left", padx=(8, 0))
         self.collision_box = ttk.Combobox(
@@ -378,6 +385,7 @@ class DarkstractorApp(tk.Tk):
         ):
             self.entry_tree.heading(column, text=t(key))
         self.auto_unpack_check.configure(text=t("gui.split_internal"))
+        self.png_check.configure(text=t("gui.save_png"))
         self.if_exists_label.configure(text=t("gui.if_exists"))
         self.collision_box.configure(values=[t(COLLISION_LABELS[policy]) for policy in COLLISION_POLICIES])
         self.collision_var.set(t(COLLISION_LABELS[self.collision_policy]))
@@ -480,8 +488,9 @@ class DarkstractorApp(tk.Tk):
         escribe nada devuelve una lista vacía, igual que un análisis vacío, y
         tomarla por análisis borraba la lista de contenedores.
 
-        ``progress_text`` da el texto del progreso cuando ``total`` no son
-        bytes, y ``cancelled_key``, el del estado si la tarea se cancela.
+        ``total`` son los pasos de la barra, y ``progress_text`` da el texto que
+        los acompaña; sin ellos sale la marquesina. ``cancelled_key`` es el del
+        estado si la tarea se cancela.
 
         El estado del progreso se fija aquí, pasada la guarda, para que un
         arranque rechazado no pise el de la operación que sigue en curso.
@@ -492,7 +501,7 @@ class DarkstractorApp(tk.Tk):
         with self.progress_lock:
             self.progress_done = 0
         self.progress_total = total
-        self.progress_text = progress_text or self._bytes_progress
+        self.progress_text = progress_text
         self.cancelled_key = cancelled_key
         self._set_busy(True)
 
@@ -512,13 +521,8 @@ class DarkstractorApp(tk.Tk):
     def _log(self, message: str) -> None:
         self.messages.put(("log", message))
 
-    def _on_progress(self, count: int) -> None:
-        """Corre en el hilo de trabajo: solo suma, nunca toca Tk."""
-        with self.progress_lock:
-            self.progress_done += count
-
     def _refresh_progress(self) -> None:
-        if not self.progress_total:
+        if not self.progress_total or self.progress_text is None:
             return
         with self.progress_lock:
             done = min(self.progress_done, self.progress_total)
@@ -527,9 +531,6 @@ class DarkstractorApp(tk.Tk):
         if not self.cancel_event.is_set():
             key, params = self.progress_text(done)
             self._set_status(key, percent=100 * done / self.progress_total, **params)
-
-    def _bytes_progress(self, done: int) -> tuple[str, dict[str, object]]:
-        return "status.progress", {"done": human_size(done), "total": human_size(self.progress_total)}
 
     def _append_log(self, message: str) -> None:
         # Cada línea lleva la fuente del idioma en que se escribió, como
@@ -818,6 +819,7 @@ class DarkstractorApp(tk.Tk):
                 "game": self.game_var.get(),
                 "output": self.output_var.get(),
                 "auto_unpack": self.auto_unpack_var.get(),
+                "png": self.png_var.get(),
                 "collision": self.collision_policy,
                 "language": get_language(),
                 "glb_scale": self.glb_scale,
@@ -847,8 +849,28 @@ class DarkstractorApp(tk.Tk):
     def _extract(self, entries: list[Entry]) -> None:
         output = Path(self.output_var.get()).expanduser()
         auto_unpack = self.auto_unpack_var.get()
+        png = self.png_var.get()
         collision_policy = self._collision_policy()
-        reserve = estimate_output_bytes(entries, auto_unpack=auto_unpack)
+        reserve = estimate_output_bytes(entries, auto_unpack=auto_unpack, png=png)
+        tracker = ExtractionProgress(entries, auto_unpack=auto_unpack, png=png)
+
+        def read(count: int) -> None:
+            """Corre en el hilo de trabajo, como `converting`: solo apunta por dónde va."""
+            with self.progress_lock:
+                tracker.on_read(count)
+                self.progress_done = tracker.done
+
+        def converting(name: str | None, number: int, count: int, fraction: float) -> None:
+            with self.progress_lock:
+                tracker.on_converting(name, number, count, fraction)
+                self.progress_done = tracker.done
+
+        def describe(_done: int) -> tuple[str, dict[str, object]]:
+            texture = tracker.texture
+            if texture is None:
+                return "status.progress", {"done": human_size(tracker.read), "total": human_size(tracker.source)}
+            name, number, count = texture
+            return "status.converting", {"name": name, "number": number, "total": count}
 
         def task():
             ensure_free_space(output, reserve)
@@ -856,9 +878,11 @@ class DarkstractorApp(tk.Tk):
                 entries,
                 output,
                 auto_unpack=auto_unpack,
+                png=png,
                 policy=collision_policy,
                 cancel=self.cancel_event,
-                progress=self._on_progress,
+                progress=read,
+                converting=converting,
                 log=self._log,
             )
 
@@ -866,7 +890,8 @@ class DarkstractorApp(tk.Tk):
             task,
             "status.extraction_done",
             self._extraction_finished,
-            total=estimate_source_bytes(entries),
+            total=tracker.total,
+            progress_text=describe,
         ):
             self._set_status("status.processing", count=len(entries))
 
@@ -962,8 +987,10 @@ class DarkstractorApp(tk.Tk):
         )
 
     def cancel(self) -> None:
+        # Una textura no se deja a medias, y una grande tarda varios segundos.
+        converting = self._status[0] == "status.converting"
         self.cancel_event.set()
-        self._set_status("status.cancelling")
+        self._set_status("status.cancelling_texture" if converting else "status.cancelling")
 
     def _poll_messages(self) -> None:
         try:

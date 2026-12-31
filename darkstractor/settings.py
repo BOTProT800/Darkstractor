@@ -17,7 +17,7 @@ from .i18n import resolve_language
 #: archivo se descarta al leer, para que una versión anterior o un fichero
 #: manipulado no inyecten estado en la aplicación.
 KNOWN_KEYS = frozenset(
-    {"game", "output", "auto_unpack", "collision", "language", "glb_scale", "glb_texture_side"}
+    {"game", "output", "auto_unpack", "png", "collision", "language", "glb_scale", "glb_texture_side"}
 )
 
 #: Políticas de duplicados, en el orden en que las ofrece la interfaz.

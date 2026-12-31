@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..errors import FormatError
 from ..i18n import t
@@ -32,6 +32,11 @@ _PF_ALPHA = 0x2
 _PF_FOURCC = 0x4
 _PF_RGB = 0x40
 _PF_LUMINANCE = 0x20000
+
+#: Marcas de `dwCaps2`: cubemap, sus seis caras y textura de volumen.
+_CAPS2_CUBEMAP = 0x200
+_CAPS2_FACES = 0xFC00
+_CAPS2_VOLUME = 0x200000
 
 #: Bytes por bloque de 4x4 píxeles de cada formato comprimido.
 _BLOCK_BYTES = {"BC1": 8, "BC2": 16, "BC3": 16, "BC4": 8, "BC5": 16}
@@ -77,6 +82,10 @@ class DdsHeader:
     masks: tuple[int, int, int, int] = (0, 0, 0, 0)
     has_alpha: bool = False
     luminance: bool = False
+    #: Caras que trae un cubemap; 1 en las demás texturas.
+    faces: int = 1
+    #: Capas de una textura de volumen; 1 en las demás.
+    depth: int = 1
 
     @property
     def label(self) -> str:
@@ -124,6 +133,10 @@ def parse_header(data: bytes) -> DdsHeader:
     bits, red, green, blue, alpha = struct.unpack_from("<IIIII", data, 88)
     if not 0 < width <= 32768 or not 0 < height <= 32768:
         raise FormatError(t("error.dds_dimensions", width=width, height=height))
+    caps2 = struct.unpack_from("<I", data, 112)[0]
+    # Un cubemap puede venir con caras de menos; sin ninguna marcada, son seis.
+    faces = ((caps2 & _CAPS2_FACES).bit_count() or 6) if caps2 & _CAPS2_CUBEMAP else 1
+    depth = max(1, struct.unpack_from("<I", data, 24)[0]) if caps2 & _CAPS2_VOLUME else 1
 
     if pf_flags & _PF_FOURCC:
         if fourcc == b"DX10":
@@ -140,6 +153,8 @@ def parse_header(data: bytes) -> DdsHeader:
             kind,
             _DISPLAY_NAMES.get(fourcc, kind),
             has_alpha=kind in ("BC2", "BC3") or bool(pf_flags & _PF_ALPHAPIXELS),
+            faces=faces,
+            depth=depth,
         )
 
     if bits not in (8, 16, 24, 32):
@@ -162,6 +177,8 @@ def parse_header(data: bytes) -> DdsHeader:
         masks=(red, green, blue, alpha),
         has_alpha=bool(alpha) and bool(pf_flags & (_PF_ALPHAPIXELS | _PF_ALPHA)) and not alpha_only,
         luminance=luminance,
+        faces=faces,
+        depth=depth,
     )
 
 
@@ -207,6 +224,9 @@ def decode(data: bytes, *, max_side: int | None = None) -> DecodedImage:
     cumpla; si la textura no trae mipmaps, que es casi la mitad del juego, se
     decodifica uno de cada ``step`` píxeles. Las dos vías conservan el alfa, de
     modo que la vista reducida describe la misma textura que la completa.
+
+    De un cubemap o una textura de volumen solo sale la primera cara o capa;
+    con todas, `decode_whole`.
     """
     header = parse_header(data)
     offset, level, width, height = select_level(header, max_side, len(data))
@@ -229,6 +249,48 @@ def decode(data: bytes, *, max_side: int | None = None) -> DecodedImage:
         rgb, alpha = _decode_raw(data, offset, width, height, header, step)
     return DecodedImage(
         _reduced(width, step), _reduced(height, step), rgb, alpha, level, step, header
+    )
+
+
+def decode_whole(data: bytes) -> DecodedImage:
+    """Decodifica a resolución completa todo lo que trae la textura.
+
+    Las seis caras de un cubemap, o las capas de una textura de volumen, salen
+    en una fila, de izquierda a derecha, en el orden del archivo y sin girar.
+    Una textura normal sale igual que con `decode`.
+    """
+    header = parse_header(data)
+    count = header.faces if header.faces > 1 else header.depth
+    if count == 1:
+        return decode(data)
+    size = level_bytes(header, header.width, header.height)
+    stride = size
+    if header.faces > 1:
+        # Detrás de cada cara van sus mipmaps; las capas de un volumen, en
+        # cambio, van seguidas. El tope frena a una cabecera corrupta.
+        for level in range(1, min(header.mipmaps, max(header.width, header.height).bit_length())):
+            stride += level_bytes(header, max(1, header.width >> level), max(1, header.height >> level))
+    needed = HEADER_SIZE + stride * (count - 1) + size
+    if len(data) < needed:
+        raise FormatError(t("error.dds_truncated", needed=needed, available=len(data)))
+
+    starts = range(HEADER_SIZE, HEADER_SIZE + stride * count, stride)
+    images = [decode(data[:HEADER_SIZE] + data[start : start + size]) for start in starts]
+    first = images[0]
+    alpha = None
+    if any(image.alpha is not None for image in images):
+        # Un BC1 sin píxeles transparentes llega sin alfa aunque otra cara sí
+        # los tenga.
+        opaque = b"\xff" * (first.width * first.height)
+        alpha = _side_by_side([image.alpha or opaque for image in images], first.width)
+    rgb = _side_by_side([image.rgb for image in images], first.width * 3)
+    return replace(first, width=first.width * count, rgb=rgb, alpha=alpha)
+
+
+def _side_by_side(planes: list[bytes], stride: int) -> bytes:
+    """Une imágenes del mismo tamaño en una fila; ``stride`` son los bytes de una línea."""
+    return b"".join(
+        plane[start : start + stride] for start in range(0, len(planes[0]), stride) for plane in planes
     )
 
 

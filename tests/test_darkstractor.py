@@ -98,6 +98,8 @@ from darkstractor.formats.zlib_stream import (
 from darkstractor.models import Archive, Entry
 from darkstractor.settings import load_settings, parse_scale, resolve_collision, save_settings
 from darkstractor.service import (
+    CONVERT_WORK,
+    ExtractionProgress,
     destination_for,
     estimate_output_bytes,
     estimate_source_bytes,
@@ -162,13 +164,15 @@ def make_dds_file(
     masks: tuple[int, int, int, int] = (0, 0, 0, 0),
     alpha_pixels: bool = False,
     pixel_flags: int | None = None,
+    caps2: int = 0,
+    depth: int = 0,
 ) -> bytes:
     """DDS mínimo pero válido: lo que se lee son sus 128 bytes de cabecera."""
     header = bytearray(128)
     header[:4] = b"DDS "
     struct.pack_into("<I", header, 4, 124)
     struct.pack_into("<I", header, 8, 0x000A1007)
-    struct.pack_into("<IIIII", header, 12, height, width, len(payload), 0, mipmaps)
+    struct.pack_into("<IIIII", header, 12, height, width, len(payload), depth, mipmaps)
     struct.pack_into("<I", header, 76, 32)
     if fourcc is not None:
         struct.pack_into("<I", header, 80, 0x4 | (0x1 if alpha_pixels else 0))
@@ -178,7 +182,7 @@ def make_dds_file(
         struct.pack_into("<I", header, 80, flags)
         struct.pack_into("<I", header, 88, bits)
         struct.pack_into("<IIII", header, 92, *masks)
-    struct.pack_into("<I", header, 108, 0x1000)
+    struct.pack_into("<II", header, 108, 0x1000, caps2)
     return bytes(header) + payload
 
 
@@ -189,6 +193,10 @@ def make_dds(payload: bytes = b"12345678") -> bytes:
 #: Rojo y azul puros en 565, los dos extremos de una paleta BC.
 RED565 = 0xF800
 BLUE565 = 0x001F
+
+#: `dwCaps2` de un cubemap con sus seis caras y de una textura de volumen.
+CUBEMAP = 0xFE00
+VOLUME = 0x200000
 
 
 def bc1_block(c0: int, c1: int, codes: list[int]) -> bytes:
@@ -666,6 +674,12 @@ class SettingsTests(unittest.TestCase):
         self.config.write_text('{"glb_scale": "x", "glb_texture_side": 777}', encoding="utf-8")
         self.assertEqual(load_settings(self.config), {"glb_scale": 1.0, "glb_texture_side": 2048})
 
+    def test_the_png_option_survives_saving_and_loading(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                save_settings({"png": value}, self.config)
+                self.assertEqual(load_settings(self.config), {"png": value})
+
     def test_a_missing_file_is_not_an_error(self) -> None:
         self.assertEqual(load_settings(SCRATCH / "no_existe.json"), {})
 
@@ -906,6 +920,61 @@ class DdsDecodingTests(LanguageMixin, unittest.TestCase):
         width, height, colour, raw = png_contents(dds.to_png(image, mode="alpha"))
         self.assertEqual((width, colour), (4, 0))
         self.assertEqual(tuple(raw[1:3]), (255, 1))
+
+    def test_a_cubemap_comes_out_with_its_faces_in_a_row(self) -> None:
+        # Cada cara de 4x4 va seguida de sus dos mipmaps, aquí en blanco: si se
+        # tomaran por caras, se verían.
+        colours = [RED565, 0x07E0, BLUE565, 0xFFE0, 0xF81F, 0x07FF]
+        payload = b"".join(solid_bc1(colour, 1) + solid_bc1(0xFFFF, 2) for colour in colours)
+        data = make_dds_file(payload, mipmaps=3, caps2=CUBEMAP)
+        image = dds.decode_whole(data)
+        self.assertEqual((image.width, image.height, image.header.faces), (24, 4, 6))
+        row = b"".join(
+            bytes(colour) * 4
+            for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255), (0, 255, 255))
+        )
+        self.assertEqual(image.rgb, row * 4)
+        self.assertIsNone(image.alpha)
+        # La vista previa sigue enseñando la primera.
+        self.assertEqual((dds.decode(data).width, dds.decode(data).rgb), (4, bytes((255, 0, 0)) * 16))
+
+    def test_a_cubemap_can_have_only_some_faces(self) -> None:
+        payload = solid_bc1(RED565, 1) + solid_bc1(BLUE565, 1)
+        image = dds.decode_whole(make_dds_file(payload, caps2=0x200 | 0x400 | 0x4000))
+        self.assertEqual((image.width, image.height), (8, 4))
+        self.assertEqual(image.rgb[:24], bytes((255, 0, 0)) * 4 + bytes((0, 0, 255)) * 4)
+
+    def test_a_face_without_holes_is_opaque_next_to_one_that_has_them(self) -> None:
+        payload = solid_bc1(RED565, 1) + bc1_block(BLUE565, RED565, [3] * 16) + solid_bc1(RED565, 4)
+        image = dds.decode_whole(make_dds_file(payload, alpha_pixels=True, caps2=CUBEMAP))
+        self.assertEqual(image.alpha, (b"\xff" * 4 + b"\x00" * 4 + b"\xff" * 16) * 4)
+
+    def test_a_volume_comes_out_with_its_slices_in_a_row(self) -> None:
+        # Tres capas de 2x1 en BGRX y, detrás de todas, el mipmap del volumen.
+        slices = [bytes((blue, 0, 0, 0)) + bytes((blue, 9, 0, 0)) for blue in (10, 20, 30)]
+        data = make_dds_file(
+            b"".join(slices) + bytes((99, 99, 99, 0)),
+            width=2,
+            height=1,
+            mipmaps=2,
+            fourcc=None,
+            bits=32,
+            masks=(0x00FF0000, 0x0000FF00, 0x000000FF, 0),
+            caps2=VOLUME,
+            depth=3,
+        )
+        image = dds.decode_whole(data)
+        self.assertEqual((image.width, image.height, image.header.depth), (6, 1, 3))
+        self.assertEqual(image.rgb, bytes((0, 0, 10, 0, 9, 10, 0, 0, 20, 0, 9, 20, 0, 0, 30, 0, 9, 30)))
+
+    def test_a_texture_with_one_image_comes_out_as_always(self) -> None:
+        # La profundidad solo cuenta si la cabecera dice que es un volumen.
+        data = make_dds_file(bc1_block(RED565, BLUE565, [0, 1, 2, 3] * 4), depth=7)
+        self.assertEqual(dds.decode_whole(data), dds.decode(data))
+
+    def test_refuses_a_cubemap_that_lacks_a_face(self) -> None:
+        with self.assertRaises(FormatError):
+            dds.decode_whole(make_dds_file(solid_bc1(RED565, 5), caps2=CUBEMAP))
 
     def test_the_alpha_view_needs_an_alpha_channel(self) -> None:
         image = dds.decode(make_dds_file(bc1_block(RED565, BLUE565, [0] * 16)))
@@ -1879,6 +1948,285 @@ class ModelExtractionTests(LanguageMixin, unittest.TestCase):
         model = members[0]
         self.assertEqual(estimate_output_bytes([model], auto_unpack=True), model.size * 4)
         self.assertEqual(estimate_output_bytes(members[1:], auto_unpack=True), sum(item.size for item in members[1:]))
+
+
+class TextureExtractionTests(LanguageMixin, unittest.TestCase):
+    """Con ``png``, cada `.dds` extraído lleva al lado su `.png`; sin él, nada cambia."""
+
+    OPAQUE = make_dds_file(bc1_block(RED565, BLUE565, [0, 1, 2, 3] * 4))
+    CLEAR = make_dds_file(
+        bc3_block(255, 1, [0, 1] * 8, RED565, BLUE565, [0] * 8 + [1] * 8), fourcc=b"DXT5"
+    )
+
+    def _source(self, name: str, data: bytes, kind: str = "upak-segment") -> Entry:
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(data)
+        return Entry(f"{name}.", 0, len(data), source, kind)
+
+    def _package(self, name: str, textures: dict[str, bytes], variant: int = 0) -> list[Entry]:
+        members = [(6, texture.encode(), data) for texture, data in textures.items()]
+        return list_obp_members(self._source(name, make_obp(members, variant=variant)))
+
+    def _output(self, name: str) -> Path:
+        output = SCRATCH / f"salida_{name}"
+        shutil.rmtree(output, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        return output
+
+    def _files(self, output: Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(output).as_posix(): path.read_bytes() for path in output.rglob("*") if path.is_file()
+        }
+
+    def test_without_the_option_nothing_changes(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                name = f"png_no_{variant}"
+                members = self._package(name, {"a": self.OPAQUE, "b": self.CLEAR}, variant)
+                plain, both = self._output(name), self._output(f"{name}_con")
+                written = extract_entries(members, plain)
+                expected = {f"{name}/a.dds": self.OPAQUE, f"{name}/b.dds": self.CLEAR}
+                self.assertEqual(self._files(plain), expected)
+                self.assertEqual(len(written), 2)
+                # Con ella salen los mismos y, aparte, los PNG.
+                written = extract_entries(members, both, png=True)
+                files = self._files(both)
+                self.assertEqual(set(files) - set(expected), {f"{name}/a.png", f"{name}/b.png"})
+                self.assertEqual({key: files[key] for key in expected}, expected)
+                self.assertEqual({path.relative_to(both).as_posix() for path in written}, set(files))
+
+    def test_the_pixels_and_the_alpha_stay_as_they_are(self) -> None:
+        output = self._output("png_pixeles")
+        extract_entries(self._package("png_pixeles", {"a_n": self.OPAQUE, "b": self.CLEAR}), output, png=True)
+        width, height, colour, raw = png_contents((output / "png_pixeles" / "a_n.png").read_bytes())
+        self.assertEqual((width, height, colour), (4, 4, 2))
+        self.assertEqual(raw, b"\x00\xff\x00\x00\x00\x00\xff\xaa\x00\x55\x55\x00\xaa" * 4)
+        width, height, colour, raw = png_contents((output / "png_pixeles" / "b.png").read_bytes())
+        self.assertEqual((width, height, colour), (4, 4, 6))
+        # Las dos filas de arriba son rojas y las de abajo azules: ni giradas.
+        red, blue = bytes((255, 0, 0, 255, 255, 0, 0, 1)), bytes((0, 0, 255, 255, 0, 0, 255, 1))
+        self.assertEqual(raw, (b"\x00" + red * 2) * 2 + (b"\x00" + blue * 2) * 2)
+
+    def test_the_png_has_the_whole_resolution(self) -> None:
+        # Más ancha que los topes de la vista previa y con mipmaps.
+        payload = solid_bc1(RED565, 1024) + solid_bc1(BLUE565, 512)
+        members = self._package("png_grande", {"wide": make_dds_file(payload, width=4096, mipmaps=2)})
+        output = self._output("png_grande")
+        extract_entries(members, output, png=True)
+        width, height, _colour, raw = png_contents((output / "png_grande" / "wide.png").read_bytes())
+        self.assertEqual((width, height), (4096, 4))
+        self.assertEqual(raw, (b"\x00" + bytes((255, 0, 0)) * 4096) * 4)
+
+    def test_a_cubemap_keeps_its_six_faces(self) -> None:
+        log: list[str] = []
+        members = self._package("png_cubo", {"sky": make_dds_file(solid_bc1(RED565, 6), caps2=CUBEMAP)})
+        output = self._output("png_cubo")
+        extract_entries(members, output, png=True, log=log.append)
+        self.assertEqual(png_contents((output / "png_cubo" / "sky.png").read_bytes())[:2], (24, 4))
+        self.assertIn("Texture sky.png: 24x4", log)
+
+    def test_the_textures_of_loose_streams_are_converted_too(self) -> None:
+        stream = struct.pack("<I", len(self.OPAQUE)) + zlib.compress(self.OPAQUE)
+        cases = {"upak-segment": ["png_flujo.dds", "png_flujo.png"], "zlib-all": None}
+        for kind, expected in cases.items():
+            with self.subTest(kind=kind):
+                entry = self._source("png_flujo", b"cabecera" + stream * (2 if kind == "zlib-all" else 1), kind)
+                output = self._output("png_flujo")
+                extract_entries([entry], output, png=True)
+                files = self._files(output)
+                if expected is None:
+                    textures = sorted(name for name in files if name.endswith(".dds"))
+                    self.assertEqual(len(textures), 2)
+                    expected = sorted(textures + [name.replace(".dds", ".png") for name in textures])
+                self.assertEqual(sorted(files), expected)
+
+    def test_an_untouched_package_has_no_textures_to_convert(self) -> None:
+        entry = self._source("png_crudo", make_obp([(6, b"a", self.OPAQUE)]))
+        output = self._output("png_crudo")
+        extract_entries([entry], output, auto_unpack=False, png=True)
+        self.assertEqual(list(self._files(output)), ["png_crudo.obp"])
+
+    def test_the_png_takes_the_name_its_texture_ends_up_with(self) -> None:
+        members = self._package("png_nombres", {"a": self.OPAQUE})
+        output = self._output("png_nombres")
+        for _ in range(2):
+            extract_entries(members, output, png=True)
+        self.assertEqual(
+            sorted(self._files(output)),
+            ["png_nombres/a.dds", "png_nombres/a.png", "png_nombres/a_1.dds", "png_nombres/a_1.png"],
+        )
+
+    def test_a_png_that_was_there_is_only_replaced_when_asked_to(self) -> None:
+        members = self._package("png_previo", {"a": self.OPAQUE})
+        output = self._output("png_previo")
+        for policy in ("rename", "skip", "overwrite"):
+            with self.subTest(policy=policy):
+                shutil.rmtree(output, ignore_errors=True)
+                (output / "png_previo").mkdir(parents=True)
+                edited = output / "png_previo" / "a.png"
+                edited.write_bytes(b"retocado")
+                log: list[str] = []
+                extract_entries(members, output, png=True, policy=policy, log=log.append)
+                self.assertTrue((output / "png_previo" / "a.dds").is_file())
+                self.assertEqual(edited.read_bytes() == b"retocado", policy != "overwrite")
+                self.assertEqual("Skipped (already exists): a.png" in log, policy != "overwrite")
+
+    def test_the_material_still_points_to_the_dds(self) -> None:
+        model = make_model([make_submesh(skinned=False, positions=SQUARE, indices=SQUARE_INDICES, material="Base_MaskA01")])
+        members = [(2, b"head", model), (5, b"Base_MaskA01", make_bod(sample_material())), (6, b"Base_Mask_Diff", self.OPAQUE)]
+        output = self._output("png_material")
+        extract_entries([self._source("png_material", make_obp(members))], output, png=True)
+        self.assertTrue((output / "png_material" / "Base_Mask_Diff.png").is_file())
+        mtl = (output / "png_material" / "head.mtl").read_text(encoding="utf-8")
+        self.assertEqual(obj_lines(mtl, "map_Kd"), [["Base_Mask_Diff.dds"]])
+
+    def test_a_texture_that_cannot_be_converted_does_not_stop_the_rest(self) -> None:
+        strange = make_dds_file(solid_bc1(RED565, 1), fourcc=b"XYZW")
+        short = make_dds_file(solid_bc1(RED565, 1), width=64, height=64)
+        members = self._package("png_rota", {"a": strange, "b": short, "c": self.OPAQUE})
+        output = self._output("png_rota")
+        log: list[str] = []
+        extract_entries(members, output, png=True, log=log.append)
+        files = self._files(output)
+        self.assertEqual(sorted(files), [f"png_rota/{name}" for name in ("a.dds", "b.dds", "c.dds", "c.png")])
+        self.assertEqual((files["png_rota/a.dds"], files["png_rota/b.dds"]), (strange, short))
+        failed = [line for line in log if "was not converted to PNG" in line]
+        self.assertEqual([line.split()[2] for line in failed], ["a.dds", "b.dds"])
+
+    def test_cancelling_between_textures_leaves_nothing_half_written(self) -> None:
+        members = self._package("png_cancelado", {"a": self.OPAQUE, "b": self.OPAQUE, "c": self.OPAQUE})
+        output = self._output("png_cancelado")
+        cancel = threading.Event()
+
+        def log(line: str) -> None:
+            if line.startswith("Texture a.png"):
+                cancel.set()
+
+        with self.assertRaises(CancelledError):
+            extract_entries(members, output, png=True, cancel=cancel, log=log)
+        files = self._files(output)
+        self.assertEqual(sorted(files), [f"png_cancelado/{name}" for name in ("a.dds", "a.png", "b.dds", "c.dds")])
+        self.assertEqual(png_contents(files["png_cancelado/a.png"])[:2], (4, 4))
+
+    def test_a_png_that_cannot_be_written_leaves_no_partial(self) -> None:
+        members = self._package("png_disco", {"a": self.OPAQUE})
+        output = self._output("png_disco")
+        move = os.replace
+
+        def full_disk(source: Path, destination: Path) -> None:
+            if Path(destination).suffix == ".png":
+                self.assertEqual(Path(source).name, "a.png.partial")
+                raise OSError("disco lleno")
+            move(source, destination)
+
+        with mock.patch("darkstractor.service.os.replace", full_disk), self.assertRaises(OSError):
+            extract_entries(members, output, png=True)
+        self.assertEqual(sorted(self._files(output)), ["png_disco/a.dds"])
+
+    def test_each_texture_is_announced_before_converting_it(self) -> None:
+        big = make_dds_file(solid_bc1(RED565, 2 * len(self.OPAQUE) // 8 - 16))
+        self.assertEqual(len(big), 2 * len(self.OPAQUE))
+        entry = self._source("png_avance", make_obp([(6, b"a", self.OPAQUE), (6, b"b", big), (8, b"c", b"clip")]))
+        other = self._source("png_avance_sin", make_obp([(8, b"d", b"clip")]))
+        output = self._output("png_avance")
+        steps: list[tuple] = []
+        extract_entries([entry, other], output, png=True, converting=lambda *step: steps.append(step))
+        # Cuenta lo que ocupan, no cuántas van: la primera es un tercio.
+        self.assertEqual(
+            steps, [("a.dds", 1, 2, 0.0), ("b.dds", 2, 2, 1 / 3), (None, 2, 2, 1.0), (None, 0, 0, 1.0)]
+        )
+        steps.clear()
+        extract_entries([entry], output, converting=lambda *step: steps.append(step))
+        self.assertEqual(steps, [])
+
+    def _bar_steps(self, entries: list[Entry], output: Path) -> tuple[ExtractionProgress, list[int], list[int]]:
+        """Extrae con PNG y devuelve por dónde va la barra, y dónde estaba al empezar cada textura."""
+        tracker = ExtractionProgress(entries, auto_unpack=True, png=True)
+        seen, converting = [0], []
+
+        def read(count: int) -> None:
+            tracker.on_read(count)
+            seen.append(tracker.done)
+
+        def convert(*step) -> None:
+            tracker.on_converting(*step)
+            seen.append(tracker.done)
+            self.assertEqual(tracker.texture, None if step[0] is None else step[:3])
+            if step[0] is not None:
+                converting.append(tracker.done)
+
+        extract_entries(entries, output, png=True, progress=read, converting=convert)
+        return tracker, seen, converting
+
+    def test_the_bar_is_not_full_until_the_last_texture_is_converted(self) -> None:
+        for variant in (0, 1):
+            with self.subTest(variant=variant):
+                entries = [
+                    member
+                    for name in ("uno", "dos")
+                    for member in self._package(f"png_barra_{name}_{variant}", {"a": self.OPAQUE, "b": self.CLEAR}, variant)
+                ]
+                tracker, seen, converting = self._bar_steps(entries, self._output("png_barra"))
+                self.assertEqual(tracker.source, estimate_source_bytes(entries))
+                self.assertEqual(tracker.total, tracker.source * (1 + CONVERT_WORK))
+                self.assertEqual(seen, sorted(seen))
+                self.assertEqual(len(converting), 4)
+                self.assertLess(converting[-1], 0.9 * tracker.total)
+                # Los tamaños de chunk cuentan su cabecera, que no se lee.
+                self.assertLessEqual(tracker.done, tracker.total)
+                self.assertGreater(tracker.done, 0.9 * tracker.total)
+
+    def test_the_bar_only_keeps_room_for_textures_that_may_come(self) -> None:
+        segment = self._source("png_hueco", make_obp([(6, b"a", self.OPAQUE), (8, b"b", b"clip")]))
+        texture, clip = list_obp_members(segment)
+        streams = replace(segment, kind="zlib-all")
+        for entries, auto_unpack, png, room in (
+            ([texture, clip], True, True, True),
+            ([texture], False, True, True),
+            ([segment], True, True, True),
+            ([segment], False, True, False),
+            ([clip], True, True, False),
+            ([streams], True, True, False),
+            ([segment], True, False, False),
+        ):
+            with self.subTest(kinds=[entry.kind for entry in entries], auto_unpack=auto_unpack, png=png):
+                tracker = ExtractionProgress(entries, auto_unpack=auto_unpack, png=png)
+                self.assertEqual(tracker.total > tracker.source, room)
+                self.assertEqual(tracker.source, estimate_source_bytes(entries))
+
+    def test_the_space_reserve_counts_the_png(self) -> None:
+        segment = self._source("png_reserva", make_obp([(6, b"a", self.OPAQUE), (8, b"b", bytes(500))]))
+        texture, clip = list_obp_members(segment)
+        for entries, auto_unpack, extra in (
+            ([texture], True, 2 * texture.size),
+            ([texture], False, 2 * texture.size),
+            ([clip], True, 0),
+            ([segment], True, 2 * segment.size),
+            # Sin separar los recursos sale el `.obp`, sin texturas.
+            ([segment], False, 0),
+        ):
+            with self.subTest(entry=entries[0].name, auto_unpack=auto_unpack):
+                before = estimate_output_bytes(entries, auto_unpack=auto_unpack)
+                self.assertEqual(estimate_output_bytes(entries, auto_unpack=auto_unpack, png=True), before + extra)
+
+    def test_the_command_line_has_the_option(self) -> None:
+        segment = self._source("png_orden", make_obp([(6, b"a", self.OPAQUE)]))
+        archive = Archive("media.upak", segment.source, "upak", [segment], note="note.manifest")
+        output = self._output("png_orden")
+        for argv, expected in (([], ["a.dds"]), (["--png", "--overwrite"], ["a.dds", "a.png"])):
+            with self.subTest(argv=argv):
+                out = io.StringIO()
+                with (
+                    mock.patch.object(cli, "scan_game", return_value=[archive]),
+                    mock.patch.object(cli, "ensure_free_space") as reserve,
+                    contextlib.redirect_stdout(out),
+                ):
+                    code = cli.main(["--lang", "en", "extract", "--output", str(output), *argv])
+                self.assertEqual(code, 0)
+                self.assertEqual(sorted(path.name for path in output.rglob("*.*")), expected)
+                self.assertIn(f"Done: {len(expected)} files", out.getvalue())
+                self.assertEqual(reserve.call_args.args[1], segment.size * (5 if "--png" in argv else 3))
 
 
 def sample_object(*, rotation: list[float] | None = None) -> BodObject:
@@ -3796,6 +4144,94 @@ class ExportWindowTests(WindowMixin, LanguageMixin, unittest.TestCase):
             release.set()
             self._wait()
         self.assertEqual(self.app.status_var.get(), "Export cancelled")
+
+    def _textures(self, name: str) -> None:
+        """Abre un paquete con dos texturas y las elige."""
+        texture = make_dds_file(solid_bc1(RED565, 1))
+        source = SCRATCH / f"{name}.upak"
+        self.addCleanup(source.unlink, missing_ok=True)
+        source.write_bytes(make_obp([(6, b"first", texture), (6, b"second", texture)]))
+        segment = Entry(f"media/{name}.", 0, source.stat().st_size, source, "upak-segment")
+        self._open(Archive("media.upak", source, "upak", [segment], note="note.manifest"))
+        self.app.entry_tree.selection_set(self.app.entry_tree.get_children())
+
+    def _extracted(self) -> list[str]:
+        return sorted(path.name for path in self.output.rglob("*") if path.is_file())
+
+    def test_the_png_box_saves_them_and_is_remembered(self) -> None:
+        self._textures("png_ventana")
+        self.assertFalse(self.app.png_var.get())
+        self.app.extract_selected()
+        self._wait()
+        self.assertEqual(self._extracted(), ["first.dds", "second.dds"])
+        shutil.rmtree(self.output)
+        self.app.png_check.invoke()
+        with mock.patch("darkstractor.gui.estimate_output_bytes", return_value=0) as reserve:
+            self.app.extract_selected()
+            self._wait()
+        self.assertTrue(reserve.call_args.kwargs["png"])
+        self.assertEqual(self._extracted(), ["first.dds", "first.png", "second.dds", "second.png"])
+        self.assertEqual(self.app.status_var.get(), "Extraction complete")
+        self.assertIn("Files written: 4", self.messagebox.showinfo.call_args.args[1])
+        self.assertIn("Texture second.png: 4x4", self.app.log_window.get("1.0", "end"))
+        with mock.patch.object(self.app, "destroy"):
+            self.app._on_close()
+        self.assertIs(load_settings(self.appdata / "Darkstractor" / "config.json")["png"], True)
+
+    def test_the_conversion_shows_its_progress_and_can_be_cancelled(self) -> None:
+        self._textures("png_ventana_avance")
+        self.app.png_check.invoke()
+        started, release = threading.Semaphore(0), threading.Semaphore(0)
+        decode = dds.decode_whole
+
+        def slow(data: bytes):
+            started.release()
+            release.acquire(timeout=10)
+            return decode(data)
+
+        # Por si algo falla antes: que el hilo no se quede esperando.
+        self.addCleanup(release.release, 2)
+        with mock.patch("darkstractor.service.dds.decode_whole", side_effect=slow):
+            self.app.extract_selected()
+            for percent, name in (("20.0", "first.dds  (1 of 2)"), ("60.0", "second.dds  (2 of 2)")):
+                self.assertTrue(started.acquire(timeout=10))
+                self.app._refresh_progress()
+                self.assertEqual(self.app.status_var.get(), f"{percent}%  •  Converting to PNG: {name}")
+                share = float(self.app.progress.cget("value")) / float(self.app.progress.cget("maximum"))
+                self.assertAlmostEqual(100 * share, float(percent), places=1)
+                if percent == "20.0":
+                    release.release()
+            release.release()
+            self._wait()
+            self.assertEqual(self.app.status_var.get(), "Extraction complete")
+            # Otra vez, y se cancela con la primera a medias: esa se acaba.
+            shutil.rmtree(self.output)
+            self.app.extract_selected()
+            self.assertTrue(started.acquire(timeout=10))
+            self.app._refresh_progress()
+            self.app.cancel()
+            self.app._refresh_progress()
+            self.assertEqual(self.app.status_var.get(), "Cancelling once the current texture is done…")
+            release.release()
+            self._wait()
+        self.assertEqual(self.app.status_var.get(), "Extraction cancelled")
+        self.assertEqual(self._extracted(), ["first.dds", "first.png", "second.dds"])
+
+    def test_the_options_fit_in_the_narrowest_window(self) -> None:
+        self.app.geometry("940x620")
+        for code in SUPPORTED_LANGUAGES:
+            set_language(code)
+            self.app._apply_language()
+            self.app.update()
+            self.assertEqual(self.app.winfo_width(), 940)
+            for name in (
+                "auto_unpack_check", "png_check", "if_exists_label", "collision_box",
+                "cancel_button", "extract_all_button", "extract_selected_button",
+            ):
+                with self.subTest(language=code, widget=name):
+                    widget = getattr(self.app, name)
+                    self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                    self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
 
     def test_the_filter_still_fits_in_the_narrowest_window(self) -> None:
         self.app.geometry("940x620")

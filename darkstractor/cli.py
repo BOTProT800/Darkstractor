@@ -145,6 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--filter", default="", help=t("cli.filter_help"))
     extract.add_argument("--inner-filter", help=t("cli.inner_filter_help"))
     extract.add_argument("--raw", action="store_true", help=t("cli.raw_help"))
+    extract.add_argument("--png", action="store_true", help=t("cli.png_help"))
     extract.add_argument("--overwrite", action="store_true")
     extract.add_argument(
         "--skip-space-check",
@@ -272,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.skip_space_check:
             try:
                 ensure_free_space(
-                    args.output, estimate_output_bytes(selected, auto_unpack=not args.raw)
+                    args.output, estimate_output_bytes(selected, auto_unpack=not args.raw, png=args.png)
                 )
             except DarkstractorError as exc:
                 # La reserva multiplica por 3 lo empaquetado porque zlib puede
@@ -283,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             selected,
             args.output,
             auto_unpack=not args.raw,
+            png=args.png,
             policy="overwrite" if args.overwrite else "rename",
             log=print,
         )

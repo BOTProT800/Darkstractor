@@ -329,7 +329,13 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide, and
   "Texture Block Compression in Direct3D 11",
   https://learn.microsoft.com/en-us/windows/win32/direct3d11/texture-block-compression-in-direct3d-11
-  (both reachable and on topic, checked 2026-11-09).
+  (both reachable and on topic, checked 2026-11-09). Since 2026-12-30 also three pages of that
+  guide: "DDS_HEADER structure",
+  https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-header, "DDS Cube Map Example",
+  https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-cubic-environment-maps,
+  and "DDS Volume Texture Example",
+  https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-volume-textures
+  (checked that day).
 - **License:** the format is publicly documented; **the license of that documentation belongs to
   Microsoft and has not been verified**. No text or code was copied, so it imposes no conditions
   on our own code.
@@ -343,7 +349,8 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   2026-11-27 also [darkstractor/textures.py](darkstractor/textures.py), which reuses its header
   reader and mipmap selection to hand DXT levels to OpenGL as they are stored. Since 2026-12-29
   [darkstractor/export_glb.py](darkstractor/export_glb.py) decodes with it the textures it puts
-  inside a GLB. The previous, header-only version is
+  inside a GLB, and since 2026-12-30 [darkstractor/service.py](darkstractor/service.py), the ones
+  it saves as PNG next to each extracted `.dds`. The previous, header-only version is
   `git show b132e3e:darkstractor/formats/dds.py`.
 - **Use:** original implementation based on a publicly documented format.
 - **Modified?:** Not applicable — nothing external was taken to modify.
@@ -352,7 +359,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
   each mipmap level is laid out one after another, and the rules for decoding the blocks: the
   565 endpoints and their interpolated palette in BC1 together with its three-colour
   punch-through mode, the explicit four-bit alpha of BC2, the eight-step interpolated alpha of
-  BC3, and the single- and two-channel variants BC4 and BC5.
+  BC3, and the single- and two-channel variants BC4 and BC5. For the PNG files, the `dwCaps2` flags
+  that mark a cubemap, its faces and a volume texture, the order of the faces, and where each face
+  and each slice starts.
 
 ### Portable Network Graphics (PNG) specification
 
@@ -369,7 +378,9 @@ outside was *knowledge about the formats*, recorded in the two sections below.
 - **Added:** 2026-11-09
 - **Where it is used:** [darkstractor/formats/dds.py](darkstractor/formats/dds.py), in `to_png`,
   which since 2026-12-29 also writes the textures that
-  [darkstractor/export_glb.py](darkstractor/export_glb.py) puts inside a GLB.
+  [darkstractor/export_glb.py](darkstractor/export_glb.py) puts inside a GLB, and since 2026-12-30
+  the PNG files that [darkstractor/service.py](darkstractor/service.py) saves next to each
+  extracted `.dds`.
 - **Use:** consulted as a reference.
 - **Modified?:** Not applicable.
 - **What it gave us:** how to write the minimal PNG that Tk can load from memory: the signature,
